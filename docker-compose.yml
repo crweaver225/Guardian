@@ -1,0 +1,41 @@
+version: "3.9"
+
+services:
+
+  inference-server:
+    build:
+      context: .                              # repo root — needed for core-ffi + inference-server
+      dockerfile: inference-server/Dockerfile
+    ports:
+      - "8001:8001"
+    volumes:
+      - ./models:/models:ro                  # place .gguf files here
+    environment:
+      INFERENCE_PORT: "8001"
+      MODEL_PATH: "/models/model.gguf"
+      N_CTX: "2048"
+    networks:
+      - guardian
+
+  proxy:
+    build:
+      context: ./proxy
+    ports:
+      - "8000:8000"
+    environment:
+      PROXY_PORT: "8000"
+      MODEL_SERVER_URL: "http://inference-server:8001"
+      AUDIT_DB_PATH: "/data/audit.db"
+    volumes:
+      - proxy-data:/data
+    depends_on:
+      - inference-server
+    networks:
+      - guardian
+
+networks:
+  guardian:
+    driver: bridge
+
+volumes:
+  proxy-data:

@@ -1,0 +1,7 @@
+models/
+core-ffi/build/
+core-ffi/install/
+proxy/.stack-work/
+inference-server/.stack-work/
+*.db
+.vscode/

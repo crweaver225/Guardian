@@ -1,0 +1,53 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "audit_entry",
+  "title": "AuditEntry",
+  "description": "A durable log record for one complete prompt/response cycle",
+  "type": "object",
+  "required": ["id", "timestamp", "prompt"],
+  "properties": {
+    "id": {
+      "type": "string",
+      "format": "uuid",
+      "description": "Unique identifier for this audit record"
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "description": "UTC timestamp when the request was received by the proxy"
+    },
+    "prompt": {
+      "type": "string",
+      "description": "The raw prompt text submitted by the caller"
+    },
+    "model": {
+      "type": ["string", "null"],
+      "description": "Model identifier used for this request"
+    },
+    "max_tokens": {
+      "type": ["integer", "null"],
+      "description": "Max tokens requested"
+    },
+    "temperature": {
+      "type": ["number", "null"],
+      "description": "Temperature used for sampling"
+    },
+    "response": {
+      "type": ["string", "null"],
+      "description": "The raw response text from the model (null if the request was blocked or errored)"
+    },
+    "latency_ms": {
+      "type": ["integer", "null"],
+      "description": "Round-trip latency in milliseconds from proxy receipt to response"
+    },
+    "filter_result": {
+      "$ref": "filter_result.json",
+      "description": "Result of pre-filter screening (Phase 2+)"
+    },
+    "screening_result": {
+      "$ref": "screening_result.json",
+      "description": "Result of post-response safety screening (Phase 4+)"
+    }
+  },
+  "additionalProperties": false
+}

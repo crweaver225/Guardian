@@ -1,0 +1,33 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "screening_result",
+  "title": "ScreeningResult",
+  "description": "Result of LLaMA Guard (or equivalent) safety screening on a model response",
+  "type": "object",
+  "required": ["safe"],
+  "properties": {
+    "safe": {
+      "type": "boolean",
+      "description": "True if the content passed safety screening"
+    },
+    "category": {
+      "type": ["string", "null"],
+      "description": "Harm category if unsafe (e.g. 'violence', 'hate_speech', 'self_harm')"
+    },
+    "score": {
+      "type": ["number", "null"],
+      "description": "Confidence score from the screener (0.0–1.0)",
+      "minimum": 0.0,
+      "maximum": 1.0
+    },
+    "explanation": {
+      "type": ["string", "null"],
+      "description": "Human-readable explanation of the screening decision"
+    },
+    "screener_model": {
+      "type": ["string", "null"],
+      "description": "Identifier of the screening model used (e.g. 'llama-guard-3')"
+    }
+  },
+  "additionalProperties": false
+}

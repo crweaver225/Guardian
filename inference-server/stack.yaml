@@ -1,0 +1,11 @@
+resolver: lts-22.43
+packages:
+  - .
+
+# Point Stack at the directory where CMake installs libguardian_llama.so and libllama.so.
+# Build core-ffi first: make build-ffi
+extra-lib-dirs:
+  - ../core-ffi/install/lib
+
+extra-include-dirs:
+  - ../core-ffi/src
