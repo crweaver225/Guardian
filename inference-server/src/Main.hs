@@ -1,11 +1,11 @@
 module Main where
 
-import Network.Wai.Handler.Warp (run)
+import           Network.Wai.Handler.Warp (run)
 
-import InferenceServer.Config (Config (..), loadConfig)
-import InferenceServer.FFI (c_guardian_llama_init, c_guardian_llama_cleanup)
-import InferenceServer.Model (withModel)
-import InferenceServer.Server (makeApp)
+import           InferenceServer.Config   (Config (..), loadConfig)
+import           InferenceServer.FFI      (c_guardian_llama_cleanup, c_guardian_llama_init)
+import           InferenceServer.Model    (withModel)
+import           InferenceServer.Server   (makeApp)
 
 main :: IO ()
 main = do

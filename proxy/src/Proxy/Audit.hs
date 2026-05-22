@@ -4,9 +4,9 @@ module Proxy.Audit
   , queryAuditRecords
   ) where
 
-import Database.SQLite.Simple (Connection, FromRow (..), Only (..), execute_, execute, query,
-                               field, open)
-import Proxy.Types (AuditRecord (..))
+import           Database.SQLite.Simple (Connection, FromRow (..), Only (..), execute, execute_,
+                                         field, open, query)
+import           Proxy.Types            (AuditRecord (..))
 
 initDb :: FilePath -> IO Connection
 initDb path = do

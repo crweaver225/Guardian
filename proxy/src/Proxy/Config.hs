@@ -3,9 +3,9 @@ module Proxy.Config
   , loadConfig
   ) where
 
-import System.Environment (lookupEnv)
-import Data.Maybe         (fromMaybe)
-import Text.Read          (readMaybe)
+import           Data.Maybe         (fromMaybe)
+import           System.Environment (lookupEnv)
+import           Text.Read          (readMaybe)
 
 data Config = Config
   { cfgPort        :: Int

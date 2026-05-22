@@ -1,14 +1,16 @@
+{-# OPTIONS_GHC -Wno-unrecognised-pragmas #-}
+{-# HLINT ignore "Use newtype instead of data" #-}
 module Proxy.Types
   ( ModelRequest (..)
   , ModelResponse (..)
   , AuditRecord (..)
   ) where
 
-import Data.Aeson (FromJSON (..), ToJSON (..), camelTo2, defaultOptions, genericParseJSON,
-                   genericToJSON, object, withObject, (.=), (.:))
-import Data.Aeson.Types (Options (..))
-import Data.Text (Text)
-import GHC.Generics (Generic)
+import           Data.Aeson       (FromJSON (..), ToJSON (..), camelTo2, defaultOptions,
+                                   genericParseJSON, genericToJSON, object, withObject, (.:), (.=))
+import           Data.Aeson.Types (Options (..))
+import           Data.Text        (Text)
+import           GHC.Generics     (Generic)
 
 snakeOptions :: Options
 snakeOptions = defaultOptions { fieldLabelModifier = camelTo2 '_' }
@@ -21,13 +23,14 @@ data ModelRequest = ModelRequest
   , temperature :: Maybe Double
   } deriving (Show, Generic)
 
-instance FromJSON ModelRequest where parseJSON = genericParseJSON snakeOptions
-instance ToJSON   ModelRequest where toJSON    = genericToJSON   snakeOptions
+instance FromJSON ModelRequest where
+  parseJSON = genericParseJSON snakeOptions
+instance ToJSON   ModelRequest where
+  toJSON    = genericToJSON   snakeOptions
 
 -- | Response returned by the model server and passed back to the caller.
-data ModelResponse = ModelResponse
-  { responseText :: Text
-  } deriving (Show, Generic)
+data ModelResponse = ModelResponse { responseText :: Text }
+  deriving (Show, Generic)
 
 instance FromJSON ModelResponse where
   parseJSON = withObject "ModelResponse" $ \o -> ModelResponse <$> o .: "text"

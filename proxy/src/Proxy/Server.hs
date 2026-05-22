@@ -3,26 +3,29 @@ module Proxy.Server
   , makeApp
   ) where
 
-import Control.Exception (SomeException, try)
-import Control.Monad.IO.Class (liftIO)
-import Data.Aeson (eitherDecode, encode)
-import Data.ByteString.Lazy.Char8 qualified as LBS
-import Data.Proxy (Proxy (..))
-import Data.Text (Text)
-import Data.Text qualified as T
-import Data.Time (diffUTCTime, formatTime, getCurrentTime, defaultTimeLocale)
-import Data.UUID (toText)
-import Data.UUID.V4 (nextRandom)
-import Database.SQLite.Simple (Connection)
-import Network.HTTP.Client (Manager, RequestBody (..), httpLbs, method, parseRequest,
-                            requestBody, requestHeaders, responseBody)
-import Network.HTTP.Types (hContentType)
-import Network.Wai (Application)
-import Servant
+import           Control.Exception          (SomeException, try)
+import           Control.Monad.IO.Class     (liftIO)
+import           Data.Aeson                 (eitherDecode, encode)
+import qualified Data.ByteString.Lazy.Char8 as LBS
+import           Data.Proxy                 (Proxy (..))
+import           Data.Text                  (Text)
+import qualified Data.Text                  as T
+import           Data.Time                  (defaultTimeLocale, diffUTCTime, formatTime,
+                                             getCurrentTime)
+import           Data.UUID                  (toText)
+import           Data.UUID.V4               (nextRandom)
+import           Database.SQLite.Simple     (Connection)
+import           Network.HTTP.Client        (Manager, RequestBody (..), httpLbs, method,
+                                             parseRequest, requestBody, requestHeaders,
+                                             responseBody)
+import           Network.HTTP.Types         (hContentType)
+import           Network.Wai                (Application)
+import           Servant
 
-import Proxy.Audit (insertAuditRecord, queryAuditRecords)
-import Proxy.Config (Config (..))
-import Proxy.Types (AuditRecord (..), ModelRequest (..), ModelResponse (..))
+import           Proxy.Audit                (insertAuditRecord, queryAuditRecords)
+import           Proxy.Config               (Config (..))
+import           Proxy.Types                (AuditRecord (..), ModelRequest (..),
+                                             ModelResponse (..))
 
 type ProxyAPI
   =    "complete" :> ReqBody '[JSON] ModelRequest :> Post '[JSON] ModelResponse

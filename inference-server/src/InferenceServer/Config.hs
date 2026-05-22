@@ -3,9 +3,9 @@ module InferenceServer.Config
   , loadConfig
   ) where
 
-import Data.Maybe (fromMaybe)
-import System.Environment (lookupEnv)
-import Text.Read (readMaybe)
+import           Data.Maybe         (fromMaybe)
+import           System.Environment (lookupEnv)
+import           Text.Read          (readMaybe)
 
 data Config = Config
   { cfgPort      :: Int

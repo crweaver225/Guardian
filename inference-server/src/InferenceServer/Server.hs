@@ -3,15 +3,15 @@ module InferenceServer.Server
   , makeApp
   ) where
 
-import Control.Exception (SomeException, try)
-import Control.Monad.IO.Class (liftIO)
-import Data.ByteString.Lazy.Char8 qualified as LBS
-import Data.Maybe (fromMaybe)
-import Data.Text (Text)
-import Servant
+import           Control.Exception          (SomeException, try)
+import           Control.Monad.IO.Class     (liftIO)
+import qualified Data.ByteString.Lazy.Char8 as LBS
+import           Data.Maybe                 (fromMaybe)
+import           Data.Text                  (Text)
+import           Servant
 
-import InferenceServer.Model (Model, complete)
-import InferenceServer.Types (ModelRequest (..), ModelResponse (..))
+import           InferenceServer.Model      (Model, complete)
+import           InferenceServer.Types      (ModelRequest (..), ModelResponse (..))
 
 type InferenceAPI
   =    "complete" :> ReqBody '[JSON] ModelRequest :> Post '[JSON] ModelResponse

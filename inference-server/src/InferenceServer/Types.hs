@@ -3,11 +3,11 @@ module InferenceServer.Types
   , ModelResponse (..)
   ) where
 
-import Data.Aeson (FromJSON (..), ToJSON (..), camelTo2, defaultOptions, genericParseJSON,
-                   genericToJSON, object, withObject, (.=), (.:))
-import Data.Aeson.Types (Options (..))
-import Data.Text (Text)
-import GHC.Generics (Generic)
+import           Data.Aeson       (FromJSON (..), ToJSON (..), camelTo2, defaultOptions,
+                                   genericParseJSON, genericToJSON, object, withObject, (.:), (.=))
+import           Data.Aeson.Types (Options (..))
+import           Data.Text        (Text)
+import           GHC.Generics     (Generic)
 
 snakeOptions :: Options
 snakeOptions = defaultOptions { fieldLabelModifier = camelTo2 '_' }

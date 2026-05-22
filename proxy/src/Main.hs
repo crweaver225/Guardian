@@ -1,11 +1,11 @@
 module Main where
 
-import Network.HTTP.Client (newManager, defaultManagerSettings)
-import Network.Wai.Handler.Warp (run)
+import           Network.HTTP.Client      (defaultManagerSettings, newManager)
+import           Network.Wai.Handler.Warp (run)
 
-import Proxy.Audit (initDb)
-import Proxy.Config (Config (..), loadConfig)
-import Proxy.Server (makeApp)
+import           Proxy.Audit              (initDb)
+import           Proxy.Config             (Config (..), loadConfig)
+import           Proxy.Server             (makeApp)
 
 main :: IO ()
 main = do

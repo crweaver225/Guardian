@@ -1,5 +1,5 @@
 .PHONY: all dev dev-local build build-ffi build-inference build-proxy \
-        run-inference run-proxy test-proxy smoke-test audit clean stop help
+        run-inference run-proxy test-proxy smoke-test audit clean stop fmt help
 
 # ── Docker targets ───────────────────────────────────────────────────────────
 
@@ -74,6 +74,12 @@ smoke-test:
 ## Fetch the 10 most recent audit log entries
 audit:
 	@curl -s 'http://localhost:8000/audit?limit=10' | python3 -m json.tool
+
+# ── Formatting ───────────────────────────────────────────────────────────────
+
+## Format all Haskell source files with stylish-haskell
+fmt:
+	find proxy/src inference-server/src -name "*.hs" | xargs stylish-haskell -i
 
 # ── Misc ─────────────────────────────────────────────────────────────────────
 

@@ -8,9 +8,9 @@ module InferenceServer.FFI
   , c_guardian_free_string
   ) where
 
-import Foreign.C.String (CString)
-import Foreign.C.Types (CFloat (..), CInt (..))
-import Foreign.Ptr (Ptr)
+import           Foreign.C.String (CString)
+import           Foreign.C.Types  (CFloat (..), CInt (..))
+import           Foreign.Ptr      (Ptr)
 
 -- Opaque handle to the C-side GuardianModel struct.
 -- Haskell never looks inside; it only passes Ptr GuardianModel to C functions.

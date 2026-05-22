@@ -7,15 +7,15 @@ module InferenceServer.Model
   , complete
   ) where
 
-import Control.Concurrent (MVar, newMVar, withMVar)
-import Control.Exception (Exception, bracket, throwIO)
-import Data.Text (Text)
-import Data.Text qualified as T
-import Foreign.C.String (peekCString, withCString)
-import Foreign.C.Types (CFloat (..))
-import Foreign.Ptr (Ptr, nullPtr)
+import           Control.Concurrent  (MVar, newMVar, withMVar)
+import           Control.Exception   (Exception, bracket, throwIO)
+import           Data.Text           (Text)
+import qualified Data.Text           as T
+import           Foreign.C.String    (peekCString, withCString)
+import           Foreign.C.Types     (CFloat (..))
+import           Foreign.Ptr         (Ptr, nullPtr)
 
-import InferenceServer.FFI
+import           InferenceServer.FFI
 
 -- | Safe handle to a loaded model.
 -- The MVar serialises inference calls — llama_context is not thread-safe.
