@@ -1,0 +1,36 @@
+module TypesSpec (spec) where
+
+import Data.Aeson  (decode, encode, eitherDecode)
+import Data.Either (isLeft)
+import Test.Hspec
+
+import InferenceServer.Types
+
+spec :: Spec
+spec = describe "InferenceServer.Types" $ do
+
+  describe "ModelRequest" $ do
+    it "roundtrips a minimal request (prompt only)" $ do
+      let req = ModelRequest "hello" Nothing Nothing Nothing
+      decode (encode req) `shouldBe` Just req
+
+    it "roundtrips a fully populated request" $ do
+      let req = ModelRequest "hello" (Just "phi3") (Just 256) (Just 0.7)
+      decode (encode req) `shouldBe` Just req
+
+    it "deserialises snake_case fields from JSON" $ do
+      let raw = "{\"prompt\":\"hi\",\"max_tokens\":64,\"temperature\":0.5}"
+      eitherDecode raw `shouldBe`
+        Right (ModelRequest "hi" Nothing (Just 64) (Just 0.5))
+
+    it "rejects JSON missing the required prompt field" $ do
+      (eitherDecode "{\"max_tokens\":64}" :: Either String ModelRequest)
+        `shouldSatisfy` isLeft
+
+  describe "ModelResponse" $ do
+    it "roundtrips correctly" $ do
+      let r = ModelResponse "The answer is 42."
+      decode (encode r) `shouldBe` Just r
+
+    it "uses 'text' as the JSON key" $ do
+      encode (ModelResponse "hi") `shouldBe` "{\"text\":\"hi\"}"

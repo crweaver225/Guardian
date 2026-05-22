@@ -21,7 +21,7 @@ data ModelRequest = ModelRequest
   , model       :: Maybe Text
   , maxTokens   :: Maybe Int
   , temperature :: Maybe Double
-  } deriving (Show, Generic)
+  } deriving (Show, Eq, Generic)
 
 instance FromJSON ModelRequest where
   parseJSON = genericParseJSON snakeOptions
@@ -30,7 +30,7 @@ instance ToJSON   ModelRequest where
 
 -- | Response returned by the model server and passed back to the caller.
 data ModelResponse = ModelResponse { responseText :: Text }
-  deriving (Show, Generic)
+  deriving (Show, Eq, Generic)
 
 instance FromJSON ModelResponse where
   parseJSON = withObject "ModelResponse" $ \o -> ModelResponse <$> o .: "text"
@@ -48,7 +48,7 @@ data AuditRecord = AuditRecord
   , recordTemperature :: Maybe Double
   , recordResponse    :: Maybe Text
   , recordLatencyMs   :: Maybe Int
-  } deriving (Show, Generic)
+  } deriving (Show, Eq, Generic)
 
 instance ToJSON AuditRecord where
   toJSON = genericToJSON snakeOptions { fieldLabelModifier = drop 6 . camelTo2 '_' }

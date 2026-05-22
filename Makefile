@@ -1,5 +1,8 @@
+FFI_LIB_DIR := $(CURDIR)/core-ffi/install/lib
+
 .PHONY: all dev dev-local build build-ffi build-inference build-proxy \
-        run-inference run-proxy test-proxy smoke-test audit clean stop fmt help
+        run-inference run-proxy test test-proxy test-inference \
+        smoke-test audit clean stop help
 
 # ── Docker targets ───────────────────────────────────────────────────────────
 
@@ -27,6 +30,15 @@ build-ffi:
 ## Remove the CMake build cache (forces a full rebuild of core-ffi)
 clean-ffi:
 	rm -rf core-ffi/build core-ffi/install
+
+## Build and run the C++ unit tests for core-ffi
+test-ffi:
+	mkdir -p core-ffi/build
+	cd core-ffi/build && cmake .. \
+	  -DCMAKE_INSTALL_PREFIX=../install \
+	  -DGUARDIAN_BUILD_TESTS=ON
+	cd core-ffi/build && make -j$$(nproc) test-guardian-ffi
+	cd core-ffi/build && LD_LIBRARY_PATH="$(FFI_LIB_DIR)" ctest --output-on-failure
 
 # ── Haskell builds ───────────────────────────────────────────────────────────
 
@@ -58,9 +70,16 @@ dev-local:
 
 # ── Tests ────────────────────────────────────────────────────────────────────
 
-## Run Haskell proxy unit tests
+## Run all unit tests (C++ FFI + proxy + inference-server)
+test: test-ffi test-proxy test-inference
+
+## Run proxy unit tests
 test-proxy:
-	cd proxy && stack test
+	cd proxy && stack test --coverage
+
+## Run inference-server unit tests (sets LD_LIBRARY_PATH for the FFI shared libs)
+test-inference:
+	cd inference-server && LD_LIBRARY_PATH="$(FFI_LIB_DIR)" stack test --coverage
 
 ## Send a test prompt to the running proxy and print the JSON response
 smoke-test:

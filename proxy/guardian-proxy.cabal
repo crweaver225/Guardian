@@ -4,19 +4,18 @@ version:       0.1.0.0
 synopsis:      AI safety proxy — audit logging and request forwarding
 build-type:    Simple
 
-executable guardian-proxy
-  main-is:          Main.hs
-  hs-source-dirs:   src
-  other-modules:
+library
+  exposed-modules:
     Proxy.Audit
     Proxy.Config
     Proxy.Server
     Proxy.Types
+  hs-source-dirs:   src
   default-language: GHC2021
   default-extensions:
     DataKinds
     OverloadedStrings
-  ghc-options:      -Wall -threaded -rtsopts -with-rtsopts=-N
+  ghc-options:      -Wall
   build-depends:
       base          >= 4.18  && < 5
     , aeson         >= 2.1   && < 2.3
@@ -31,3 +30,41 @@ executable guardian-proxy
     , uuid          >= 1.3   && < 1.4
     , wai           >= 3.2   && < 3.3
     , warp          >= 3.3   && < 3.5
+
+executable guardian-proxy
+  main-is:          Main.hs
+  hs-source-dirs:   app
+  default-language: GHC2021
+  ghc-options:      -Wall -threaded -rtsopts -with-rtsopts=-N
+  build-depends:
+      base           >= 4.18 && < 5
+    , guardian-proxy
+    , http-client    >= 0.7  && < 0.8
+    , warp           >= 3.3  && < 3.5
+
+test-suite guardian-proxy-test
+  type:               exitcode-stdio-1.0
+  main-is:            Spec.hs
+  hs-source-dirs:     test
+  other-modules:
+    AuditSpec
+    ServerSpec
+    TypesSpec
+  default-language:   GHC2021
+  default-extensions:
+    DataKinds
+    OverloadedStrings
+  ghc-options:        -Wall -threaded -rtsopts -with-rtsopts=-N
+  build-tool-depends: hspec-discover:hspec-discover
+  build-depends:
+      base            >= 4.18  && < 5
+    , aeson           >= 2.1   && < 2.3
+    , bytestring      >= 0.11  && < 0.13
+    , guardian-proxy
+    , hspec           >= 2.10  && < 3
+    , hspec-wai       >= 0.11  && < 0.12
+    , http-client     >= 0.7   && < 0.8
+    , http-types      >= 0.12  && < 0.13
+    , sqlite-simple   >= 0.4   && < 0.5
+    , text            >= 2.0   && < 2.2
+    , wai             >= 3.2   && < 3.3

@@ -4,22 +4,19 @@ version:       0.1.0.0
 synopsis:      Guardian inference server — Haskell HTTP server backed by llama.cpp via C FFI
 build-type:    Simple
 
-executable guardian-inference
-  main-is:          Main.hs
-  hs-source-dirs:   src
-  other-modules:
+library
+  exposed-modules:
     InferenceServer.Config
     InferenceServer.FFI
     InferenceServer.Model
     InferenceServer.Server
     InferenceServer.Types
+  hs-source-dirs:   src
   default-language: GHC2021
   default-extensions:
     DataKinds
     OverloadedStrings
-  ghc-options:      -Wall -threaded -rtsopts -with-rtsopts=-N
-  -- Link against the shared libraries built by core-ffi.
-  -- Stack supplies the search path via extra-lib-dirs in stack.yaml.
+  ghc-options:      -Wall
   extra-libraries:  guardian_llama
   build-depends:
       base             >= 4.18  && < 5
@@ -30,3 +27,40 @@ executable guardian-inference
     , text             >= 2.0   && < 2.2
     , warp             >= 3.3   && < 3.5
     , wai              >= 3.2   && < 3.3
+
+executable guardian-inference
+  main-is:          Main.hs
+  hs-source-dirs:   app
+  default-language: GHC2021
+  ghc-options:      -Wall -threaded -rtsopts -with-rtsopts=-N
+  build-depends:
+      base               >= 4.18 && < 5
+    , guardian-inference
+    , warp               >= 3.3  && < 3.5
+
+test-suite guardian-inference-test
+  type:               exitcode-stdio-1.0
+  main-is:            Spec.hs
+  hs-source-dirs:     test
+  other-modules:
+    ConfigSpec
+    ServerSpec
+    TypesSpec
+  default-language:   GHC2021
+  default-extensions:
+    DataKinds
+    OverloadedStrings
+  ghc-options:        -Wall -threaded -rtsopts -with-rtsopts=-N
+  build-tool-depends: hspec-discover:hspec-discover
+  -- extra-libraries propagates from guardian-inference but we list it
+  -- explicitly so the test binary links correctly.
+  extra-libraries:    guardian_llama
+  build-depends:
+      base               >= 4.18  && < 5
+    , aeson              >= 2.1   && < 2.3
+    , bytestring         >= 0.11  && < 0.13
+    , guardian-inference
+    , hspec              >= 2.10  && < 3
+    , hspec-wai          >= 0.11  && < 0.12
+    , http-types         >= 0.12  && < 0.13
+    , text               >= 2.0   && < 2.2

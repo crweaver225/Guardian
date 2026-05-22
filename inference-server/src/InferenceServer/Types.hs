@@ -17,14 +17,14 @@ data ModelRequest = ModelRequest
   , model       :: Maybe Text
   , maxTokens   :: Maybe Int
   , temperature :: Maybe Double
-  } deriving (Show, Generic)
+  } deriving (Show, Eq, Generic)
 
 instance FromJSON ModelRequest where parseJSON = genericParseJSON snakeOptions
 instance ToJSON   ModelRequest where toJSON    = genericToJSON   snakeOptions
 
 data ModelResponse = ModelResponse
   { responseText :: Text
-  } deriving (Show, Generic)
+  } deriving (Show, Eq, Generic)
 
 instance FromJSON ModelResponse where
   parseJSON = withObject "ModelResponse" $ \o -> ModelResponse <$> o .: "text"

@@ -7,7 +7,6 @@ import           Control.Exception          (SomeException, try)
 import           Control.Monad.IO.Class     (liftIO)
 import           Data.Aeson                 (eitherDecode, encode)
 import qualified Data.ByteString.Lazy.Char8 as LBS
-import           Data.Proxy                 (Proxy (..))
 import           Data.Text                  (Text)
 import qualified Data.Text                  as T
 import           Data.Time                  (defaultTimeLocale, diffUTCTime, formatTime,
@@ -19,7 +18,6 @@ import           Network.HTTP.Client        (Manager, RequestBody (..), httpLbs,
                                              parseRequest, requestBody, requestHeaders,
                                              responseBody)
 import           Network.HTTP.Types         (hContentType)
-import           Network.Wai                (Application)
 import           Servant
 
 import           Proxy.Audit                (insertAuditRecord, queryAuditRecords)

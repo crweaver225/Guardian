@@ -43,3 +43,37 @@ target_link_libraries(guardian_llama PUBLIC llama)
 install(TARGETS guardian_llama llama
   LIBRARY DESTINATION lib
 )
+
+# ── Tests (opt-in) ────────────────────────────────────────────────────────────
+# Build with: cmake .. -DGUARDIAN_BUILD_TESTS=ON
+# Run with:   make test-guardian-ffi  (or ctest)
+option(GUARDIAN_BUILD_TESTS "Build guardian_ffi C++ unit tests" OFF)
+
+if(GUARDIAN_BUILD_TESTS)
+  FetchContent_Declare(
+    googletest
+    GIT_REPOSITORY https://github.com/google/googletest.git
+    GIT_TAG        main
+    GIT_SHALLOW    TRUE
+  )
+  # Do not install gtest alongside our own targets.
+  set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
+  FetchContent_MakeAvailable(googletest)
+
+  enable_testing()
+
+  add_executable(test-guardian-ffi
+    test/test_guardian_llama.cpp
+  )
+
+  target_link_libraries(test-guardian-ffi
+    PRIVATE guardian_llama GTest::gtest
+  )
+
+  target_include_directories(test-guardian-ffi
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
+  )
+
+  include(GoogleTest)
+  gtest_discover_tests(test-guardian-ffi)
+endif()

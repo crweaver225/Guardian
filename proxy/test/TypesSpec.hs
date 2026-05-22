@@ -1,0 +1,45 @@
+module TypesSpec (spec) where
+
+import Data.Aeson  (decode, encode, eitherDecode)
+import Data.Either (isLeft)
+import Test.Hspec
+
+import Proxy.Types
+
+spec :: Spec
+spec = describe "Proxy.Types" $ do
+
+  describe "ModelRequest" $ do
+    it "roundtrips a minimal request (prompt only)" $ do
+      let req = ModelRequest "hello" Nothing Nothing Nothing
+      decode (encode req) `shouldBe` Just req
+
+    it "roundtrips a fully populated request" $ do
+      let req = ModelRequest "hello" (Just "phi3") (Just 256) (Just 0.7)
+      decode (encode req) `shouldBe` Just req
+
+    it "deserialises snake_case fields from JSON" $ do
+      let raw = "{\"prompt\":\"hi\",\"max_tokens\":64,\"temperature\":0.5}"
+      eitherDecode raw `shouldBe`
+        Right (ModelRequest "hi" Nothing (Just 64) (Just 0.5))
+
+    it "rejects JSON missing the required prompt field" $ do
+      let raw = "{\"max_tokens\":64}"
+      (eitherDecode raw :: Either String ModelRequest)
+        `shouldSatisfy` isLeft
+
+  describe "ModelResponse" $ do
+    it "roundtrips correctly" $ do
+      let r = ModelResponse "The answer is 42."
+      decode (encode r) `shouldBe` Just r
+
+    it "uses 'text' as the JSON key" $ do
+      let r = ModelResponse "hi"
+      encode r `shouldBe` "{\"text\":\"hi\"}"
+
+  describe "AuditRecord" $ do
+    it "serialises without error" $ do
+      let r = AuditRecord "uuid-1" "2025-01-01T00:00:00Z"
+                "hello" Nothing Nothing Nothing Nothing Nothing
+      -- ToJSON is defined; just verify it produces non-empty output
+      encode r `shouldNotBe` ""

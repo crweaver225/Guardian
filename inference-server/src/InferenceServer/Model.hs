@@ -1,5 +1,5 @@
 module InferenceServer.Model
-  ( Model
+  ( Model (..)   -- constructor exported so tests can build a null model
   , ModelError (..)
   , loadModel
   , freeModel

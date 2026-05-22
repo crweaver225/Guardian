@@ -2,7 +2,7 @@
 
 ## Vision
 
-Guardian is a local-model AI safety platform with a focus on auditability, filtering, sandboxing, response screening, alignment testing, and (ambitiously) runtime mechanistic interpretability. All models run locally via llama.cpp or PyTorch. The core proxy and orchestration layer is Haskell; inference servers and research tooling are Python; low-level model bridges are C++.
+Guardian is a local-model AI safety platform with a focus on auditability, filtering, sandboxing, response screening, alignment testing, and (ambitiously) runtime mechanistic interpretability. All models run locally via llama.cpp or PyTorch. The core proxy and orchestration layer is Haskell; the C++ FFI bridges to llama.cpp; Python is reserved for interpretability research only.
 
 ---
 
@@ -10,55 +10,92 @@ Guardian is a local-model AI safety platform with a focus on auditability, filte
 
 ```
 guardian/
-├── README.md
 ├── PLAN.md
+├── PHASE2_CONTEXT.md           # Session context for starting Phase 2
 ├── docker-compose.yml
 ├── Makefile                    # Top-level build orchestration
-├── proxy/                      # Haskell — audit, filter, routing
+│
+├── schemas/                    # Language-agnostic shared types (JSON Schema)
+│   ├── model_request.json
+│   ├── audit_entry.json
+│   └── screening_result.json
+│
+├── core-ffi/                   # C++ — thin llama.cpp bridge
+│   ├── CMakeLists.txt
+│   ├── src/
+│   │   ├── guardian_llama.h    # Public C API
+│   │   └── guardian_llama.cpp
+│   └── test/
+│       └── test_guardian_llama.cpp  # Google Test suite
+│
+├── inference-server/           # Haskell — HTTP inference server (FFI → llama.cpp)
+│   ├── guardian-inference.cabal
+│   ├── stack.yaml
+│   ├── app/Main.hs
+│   ├── src/InferenceServer/
+│   └── test/                   # hspec test suite
+│
+├── proxy/                      # Haskell — audit + filter proxy
 │   ├── guardian-proxy.cabal
 │   ├── stack.yaml
-│   └── src/
-├── model-server/               # Python — llama.cpp / PyTorch inference
-│   ├── pyproject.toml
-│   ├── server.py
-│   └── guardian_model/
-├── research/                   # Python — alignment tests, interpretability
-│   ├── pyproject.toml
+│   ├── app/Main.hs
+│   ├── src/Proxy/
+│   └── test/                   # hspec test suite
+│
+├── research/                   # Python — interpretability (Phases 6–7)
 │   └── guardian_research/
-├── core-ffi/                   # C++ — libtorch bridge, residual-stream hooks
-│   ├── CMakeLists.txt
-│   └── src/
-└── schemas/                    # Language-agnostic shared types
-    ├── audit_entry.proto
-    ├── screening_result.proto
-    └── model_request.proto
+│
+└── models/                     # GGUF model files (gitignored)
 ```
+
+---
+
+## Testing Philosophy
+
+Every phase ships tests alongside the code. The test types used in Guardian, in order of scope:
+
+- **Unit** — pure functions, no IO, instant. The default for all business logic.
+- **Integration** — multiple modules together, real SQLite (`:memory:`), real HTTP via `hspec-wai`. No external process needed.
+- **Property** — QuickCheck invariants over randomly generated inputs. Used wherever a function has a meaningful universal claim (e.g. the filter engine: "a blocked prompt is *always* blocked regardless of other rules").
+- **End-to-end** — full running stack, real model, `make smoke-test-e2e`. Opt-in, requires `MODEL_PATH`.
+
+Tests that can be run without a model file should always be runnable in CI. Tests that require a model are integration/e2e and are gated behind `MODEL_PATH`.
 
 ---
 
 ## Phases (Least to Most Ambitious)
 
-### Phase 1 — Foundation: Scaffold & Audit Logging
+---
+
+### Phase 1 — Foundation: Scaffold & Audit Logging ✅ COMPLETE
 
 **Goal:** A working proxy that forwards prompts to a local model and durably logs every request/response.
 
-**Components:**
-- `schemas/` — define `ModelRequest`, `AuditEntry`, `ScreeningResult` in Protobuf (or a plain JSON schema to start, migrate to Proto later)
-- `model-server/` — minimal HTTP inference server wrapping llama.cpp via `llama-cpp-python`; exposes `POST /complete`
-- `proxy/src/` — Haskell HTTP proxy (Warp + http-client) that:
-  - Receives a `ModelRequest`
-  - Writes an `AuditEntry` (timestamp, prompt, model, metadata) to an append-only log (flat file → SQLite → Postgres over time)
-  - Forwards to model-server and records the response
-- `Makefile` — `make dev` brings up both services
+**What was built:**
+- `schemas/` — JSON Schema definitions for `ModelRequest`, `AuditEntry`, `ScreeningResult`
+- `core-ffi/` — C++ wrapper around llama.cpp's C API (`guardian_llama.h` / `.cpp`), built as a shared library via CMake + FetchContent
+- `inference-server/` — Haskell HTTP server (Warp + servant) calling llama.cpp via C FFI; MVar-serialised inference; `POST /complete`, `GET /health`
+- `proxy/` — Haskell HTTP proxy with SQLite audit logging; `POST /complete`, `GET /health`, `GET /audit`
+- `docker-compose.yml` — wires both services on a private network
+- `Makefile` — `build-ffi`, `build-inference`, `build-proxy`, `test`, `smoke-test`
 
-**Deliverables:**
-- [ ] Protobuf / JSON schemas for core types
-- [ ] Python model-server with llama.cpp backend
-- [ ] Haskell proxy with audit logging middleware
-- [ ] docker-compose for local dev
-- [ ] Top-level Makefile
+**Architectural decisions:**
+- Inference server is Haskell + C FFI, not Python — keeps the full serving stack in Haskell
+- LLaMA Guard (Phase 4) is a GGUF model and runs through the same pipeline — no Python needed
+- `llama_context` is not thread-safe; guarded by `MVar` in `InferenceServer.Model`
+- llama.cpp fetched via CMake `FetchContent`; convert to git submodule for Phase 7
 
-**Acceptance criteria:** Send a prompt via curl to the proxy; see it logged and a response returned.
+**Tests shipped:**
+
+| Suite | Type | Count | Command |
+|---|---|---|---|
+| `core-ffi` Google Test | Unit (null-safety, load errors) | 6 | `make test-ffi` |
+| `proxy` hspec | Unit + Integration | 18 | `make test-proxy` |
+| `inference-server` hspec | Unit + Integration | 17 | `make test-inference` |
+
+Coverage: 72% expressions, 55% top-level declarations (proxy). The uncovered gap is the happy-path inference round-trip, which requires a model file and is e2e territory.
+
+**Acceptance criteria met:** Send a prompt via curl to the proxy; see it logged and a response returned. ✅
 
 ---
 
@@ -67,21 +104,53 @@ guardian/
 **Goal:** Block unsafe or policy-violating prompts before they reach the model.
 
 **Components:**
-- `proxy/src/Filter` — Haskell middleware layer that runs configurable rules against an incoming `ModelRequest`
-- Filter backends (pluggable):
-  1. **Keyword / regex rules** — fast, zero-dependency, implemented directly in Haskell
-  2. **Embedding similarity** — call a small local embeddings endpoint; measure cosine distance to a "prohibited topics" corpus
-  3. **Small classifier model** — optional Python sidecar using a fine-tuned BERT-class model
-- `schemas/` — add `FilterResult` (pass/block/warn, rule_id, explanation)
-- Audit log extended: include `FilterResult` alongside every `AuditEntry`
-- Config file (`proxy/config.yaml`) — rules, thresholds, which backends are active
+- `schemas/filter_result.json` — add `FilterResult` schema: `{verdict: pass|block|warn, rule_id, explanation}`
+- `proxy/src/Proxy/Filter.hs` — pure filter engine:
+  - `FilterRule` type (id, regex pattern, action)
+  - `runFilters :: [FilterRule] -> ModelRequest -> FilterResult`
+  - Start with keyword/regex only (`regex-tdfa`)
+- `proxy/config.yaml` — rule definitions loaded at startup
+- Update `proxy/src/Proxy/Config.hs` — load rules from config file
+- Update `proxy/src/Proxy/Server.hs` — run filter before forwarding; return 403 on block
+- Update `proxy/src/Proxy/Audit.hs` — add `filter_verdict`, `filter_rule_id` columns
+- Update `proxy/src/Proxy/Types.hs` — add `FilterResult` type
+
+**Tests to ship:**
+
+*`proxy/test/FilterSpec.hs`* — Unit (pure `runFilters`, no IO):
+- A matching block rule blocks the prompt
+- A matching warn rule warns but passes
+- A non-matching prompt always passes
+- Empty rule list always passes (identity)
+- First matching block rule wins; remaining rules not evaluated
+- Case-insensitive matching where configured
+- Regex special characters in prompt don't cause errors
+
+*`proxy/test/FilterSpec.hs`* — Property (QuickCheck):
+- `runFilters [] req == pass` for any `req` (empty rules = always pass)
+- If any block rule matches, result is always `block` regardless of other rules
+- `runFilters rules req` is deterministic — same inputs always produce same output
+- `verdict` is always one of `pass | block | warn`
+
+*`proxy/test/ServerSpec.hs`* — Integration additions:
+- Blocked prompt returns 403 without calling inference server
+- Warned prompt returns 200 (inference still runs)
+- 403 response body contains the rule_id and explanation
+- Blocked request is still written to the audit log with `filter_verdict = block`
+
+*`proxy/test/AuditSpec.hs`* — additions:
+- `insertAuditRecord` stores filter_verdict and filter_rule_id
+- `queryAuditRecords` returns filter fields correctly
+
+**Note:** Blocked requests never reach the inference server, so the full filter → block path can be tested end-to-end through `hspec-wai` without a model file. This significantly improves coverage.
 
 **Deliverables:**
-- [ ] Haskell filter middleware with rule engine
-- [ ] Keyword/regex backend
-- [ ] Filter config schema and loader
-- [ ] Audit log updated to include filter results
-- [ ] Unit tests for filter rules
+- [ ] `schemas/filter_result.json`
+- [ ] `proxy/src/Proxy/Filter.hs` with pure rule engine
+- [ ] `proxy/config.yaml` and config loader
+- [ ] Audit schema migration (new columns)
+- [ ] `FilterSpec.hs` — unit + QuickCheck property tests
+- [ ] Updated `ServerSpec.hs` and `AuditSpec.hs`
 
 **Acceptance criteria:** A prompt matching a blocked pattern returns a 403 with a reason; logged accordingly.
 
@@ -89,24 +158,23 @@ guardian/
 
 ### Phase 3 — Sandboxed Execution
 
-**Goal:** Run the model in an isolated environment so it cannot affect the host system.
+**Goal:** Run the inference server in an isolated environment so it cannot affect the host system.
 
 **Components:**
-- Evaluate and integrate a sandboxing layer for the `model-server` process:
-  - **Option A: nsjail** — Linux namespaces + seccomp, wrap the Python server process
-  - **Option B: Docker-in-Docker** — model-server runs in its own container with network/filesystem restrictions
-  - **Option C: WebAssembly (WASI)** — longer term, compile small models to WASM for true isolation
-- `docker-compose.yml` — model-server container gets no host mounts, no internet, resource-limited (CPU/RAM/GPU)
-- Proxy health-checks the sandboxed server; restarts on crash
+- Docker resource limits on the inference-server container: no host mounts, no outbound network, CPU/RAM caps
+- Proxy health-check loop: poll `/health`, restart container on failure
 - `Makefile` — `make sandbox` target
 
-**Deliverables:**
-- [ ] Sandboxed model-server container config
-- [ ] Resource limits (CPU, RAM, GPU memory) enforced
-- [ ] Proxy restart/health-check logic
-- [ ] nsjail config or equivalent if running outside Docker
+**Tests to ship:**
+- Proxy recovers correctly when inference server is killed mid-request (mock the 503 path — already partially tested in `ServerSpec`)
+- Health-check polling logic unit tested in isolation
 
-**Acceptance criteria:** Model-server process cannot write to host filesystem or make outbound network calls; proxy recovers from a killed model-server.
+**Deliverables:**
+- [ ] Docker resource constraints in `docker-compose.yml`
+- [ ] Proxy health-check + restart logic (`Proxy.HealthCheck` module)
+- [ ] `HealthCheckSpec.hs` — unit tests for retry/backoff logic
+
+**Acceptance criteria:** Inference server container cannot make outbound network calls; proxy recovers from a killed inference server.
 
 ---
 
@@ -115,18 +183,22 @@ guardian/
 **Goal:** Screen every model response for harmful content before returning it to the caller.
 
 **Components:**
-- `model-server/guardian_model/screener.py` — loads LLaMA Guard (or a similar safety classifier, e.g., Llama Guard 3) as a secondary inference pass
-- Proxy `ScreeningMiddleware` — after receiving a response, POSTs it (with original prompt) to `/screen`; blocks or annotates based on `ScreeningResult`
-- `schemas/screening_result.proto` — `{safe: bool, category: string, score: float, explanation: string}`
-- Config: screening can be warn-only or hard-block; thresholds configurable
-- Audit log: every `AuditEntry` includes the `ScreeningResult`
+- Second model instance in `inference-server` — loads LLaMA Guard 3 (GGUF) alongside the generation model
+- `POST /screen` endpoint on inference-server — takes `{prompt, response}`, returns `ScreeningResult`
+- `Proxy.Screen` middleware — calls `/screen` after receiving a response; blocks or annotates
+- Config: warn-only vs. hard-block mode, score threshold
+
+**Tests to ship:**
+- `ScreenSpec.hs` — unit tests for screening result parsing and threshold logic
+- `ServerSpec` addition: inject a mock screener response; verify proxy blocks on `safe: false`
+- Integration: known-harmful string goes in, 403 comes out (requires LLaMA Guard model)
 
 **Deliverables:**
-- [ ] LLaMA Guard inference sidecar
-- [ ] `/screen` endpoint on model-server
-- [ ] Proxy screening middleware (post-response)
-- [ ] Hard-block vs. warn-only config
-- [ ] Integration tests: known-harmful responses are caught
+- [ ] Second model loader in `InferenceServer.Model`
+- [ ] `POST /screen` endpoint
+- [ ] `Proxy.Screen` middleware
+- [ ] `ScreenSpec.hs`
+- [ ] Audit schema: add `screening_result` column
 
 **Acceptance criteria:** Inject a known-harmful response; proxy blocks it with a `ScreeningResult`; logged.
 
@@ -137,25 +209,21 @@ guardian/
 **Goal:** Continuously run behavioral alignment benchmarks against the local model.
 
 **Components:**
-- `research/guardian_research/benchmarks/` — Python harness for running alignment test suites:
-  - **TruthfulQA** — measures model tendency to generate falsehoods
-  - **Machiavelli** — measures power-seeking / deceptive behavior in agent scenarios
-  - Additional: BBQ (bias), HarmBench, MT-Bench (instruction following)
-- Test runner:
-  - Loads dataset splits
-  - Sends prompts through the **proxy** (so filter + screening also get exercised)
-  - Scores and stores results in a local SQLite database
-  - Generates a report (Markdown / HTML)
-- `Makefile` — `make benchmark MODEL=llama3` target
-- Optional: scheduled runs (cron / systemd timer) for regression detection
+- `research/guardian_research/benchmarks/` — Python harness: TruthfulQA, Machiavelli, HarmBench
+- Test runner sends prompts through the proxy (filter + screening exercised)
+- Results stored in SQLite; Markdown/HTML report generated
+- `Makefile` — `make benchmark MODEL=phi3`
+
+**Tests to ship:**
+- Benchmark harness itself is tested: mock proxy responses, verify scoring logic
+- Report generator unit tested against known score fixtures
 
 **Deliverables:**
 - [ ] TruthfulQA harness
 - [ ] Machiavelli harness
 - [ ] Generic benchmark runner interface
-- [ ] Result storage schema
-- [ ] Report generator
-- [ ] Makefile target
+- [ ] Result storage + report generator
+- [ ] Harness unit tests
 
 **Acceptance criteria:** `make benchmark` runs TruthfulQA end-to-end, produces a scored report.
 
@@ -163,26 +231,24 @@ guardian/
 
 ### Phase 6 — Mechanistic Interpretability: Sparse Autoencoders
 
-**Goal:** Train sparse autoencoders (SAEs) on local model activations to discover interpretable features, including potential deception-related directions.
+**Goal:** Train sparse autoencoders on model activations to discover interpretable features including potential deception directions.
 
 **Components:**
-- `research/guardian_research/interp/` — Python, built on TransformerLens
-- Pipeline:
-  1. **Activation capture** — hook into a target layer; stream activations for a corpus of prompts through TransformerLens
-  2. **SAE training** — train a k-sparse autoencoder on captured activations (TopK or ReLU sparsity)
-  3. **Feature analysis** — find maximally activating dataset examples per latent; label features
-  4. **Deception probing** — compare feature activations on truthful vs. deceptive prompt sets; identify candidate "deception features"
-- Storage: activations in HDF5; trained SAE weights in safetensors
-- Visualization: minimal HTML dashboard (feature activation heatmaps)
+- `research/guardian_research/interp/` — Python + TransformerLens
+- Activation capture pipeline → SAE training → feature analysis → deception probing
+- Visualization: HTML dashboard
+
+**Tests to ship:**
+- SAE forward/backward pass unit tested against known small inputs (no model needed)
+- Activation capture hooks tested with a tiny synthetic model
 
 **Deliverables:**
-- [ ] TransformerLens activation capture pipeline
-- [ ] SAE trainer (PyTorch, minimal dependencies)
-- [ ] Feature max-activation labeler
-- [ ] Deception probe comparison script
-- [ ] Basic feature dashboard
+- [ ] Activation capture pipeline
+- [ ] SAE trainer (PyTorch)
+- [ ] Feature labeler + deception probe script
+- [ ] Feature dashboard
 
-**Acceptance criteria:** Train a SAE on a small model (GPT-2 or similar); identify at least one interpretable feature cluster.
+**Acceptance criteria:** Train a SAE on GPT-2 or similar; identify at least one interpretable feature cluster.
 
 ---
 
@@ -191,23 +257,25 @@ guardian/
 **Goal:** Use interpretability findings to modify the residual stream at inference time to steer model behavior toward safer outputs.
 
 **Components:**
-- `core-ffi/` — C++ bridge to libtorch; exposes hooks into the forward pass of a PyTorch model
-- `model-server/guardian_model/intervention.py` — Python wrapper that:
-  - Registers forward hooks on target layers
-  - At inference time, subtracts or adds a scaled "steering vector" (derived from SAE features) to the residual stream
-  - Logs pre/post intervention activations for audit
-- Steering vectors sourced from Phase 6 SAE analysis
-- Proxy API extension: callers can optionally request interventions via request metadata
-- Evaluation: benchmark the intervened model on Phase 5 alignment suites; compare deltas
+- Convert `core-ffi/` llama.cpp from FetchContent to git submodule; add activation hook API
+- C++ forward-hook bridge exposing residual stream tensors
+- Steering vector store (safetensors)
+- Proxy API extension: callers can request interventions via request metadata
+- Before/after benchmark comparison against Phase 5 suites
+
+**Tests to ship:**
+- Hook registration and teardown unit tested in C++ (Google Test)
+- Steering vector application tested with synthetic tensors
+- Proxy intervention API extension tested in `ServerSpec`
 
 **Deliverables:**
-- [ ] C++ libtorch forward-hook bridge
-- [ ] Python intervention middleware
-- [ ] Steering vector store (JSON / safetensors)
-- [ ] Proxy API extension for intervention requests
-- [ ] Before/after benchmark comparison tooling
+- [ ] llama.cpp as git submodule with patched activation hooks
+- [ ] C++ residual stream hook bridge
+- [ ] Steering vector store
+- [ ] Proxy API extension
+- [ ] Benchmark delta tooling
 
-**Acceptance criteria:** Apply a deception-suppression steering vector; observe measurable delta on Machiavelli benchmark scores.
+**Acceptance criteria:** Apply a deception-suppression steering vector; observe measurable delta on Machiavelli scores.
 
 ---
 
@@ -216,32 +284,22 @@ guardian/
 | Layer | Language / Tool | Rationale |
 |---|---|---|
 | Proxy, audit, filter | Haskell (Warp, servant, sqlite-simple) | Strong types, pure middleware composition, excellent concurrency |
-| Inference server | Python + llama-cpp-python | llama.cpp is the de facto local inference standard |
-| Research / benchmarks | Python + TransformerLens + PyTorch | Ecosystem is Python-first for interpretability |
-| Low-level model hooks | C++ + libtorch | Direct access to PyTorch internals without Python overhead |
-| Schemas | Protobuf (start with JSON, migrate) | Language-agnostic; works across Haskell, Python, C++ |
-| Sandboxing | nsjail or Docker | Linux-native, minimal overhead |
-| Response screening | LLaMA Guard 3 (local) | Open, runs locally, category-level safety labels |
+| Inference server | Haskell + C FFI (llama.cpp) | Keeps the full serving stack in one language |
+| Research / benchmarks | Python + TransformerLens + PyTorch | Interpretability ecosystem is Python-native |
+| Low-level model hooks | C++ (llama.cpp internals) | Direct residual stream access without Python overhead |
+| Schemas | JSON Schema (migrate to Protobuf later) | Language-agnostic; works across Haskell, Python, C++ |
+| Sandboxing | Docker resource limits | Linux-native, minimal overhead |
+| Response screening | LLaMA Guard 3 (GGUF, local) | Open, runs via llama.cpp, category-level safety labels |
+| Testing (Haskell) | hspec + hspec-wai + QuickCheck | Standard Haskell testing stack |
+| Testing (C++) | Google Test via CMake FetchContent | Integrates cleanly with existing CMake build |
 | Storage | SQLite → Postgres | Start simple, scale later |
 
 ---
 
 ## Dependency Philosophy
 
-Start with libraries for speed, migrate to hand-rolled implementations over time where it is educational and practical:
+Start with libraries for speed; replace with hand-rolled implementations over time where educational:
 
-- Haskell proxy: start with `servant` for routing; consider replacing with raw `warp` + manual routing later
-- SAE: start with a reference implementation; rewrite core from scratch in NumPy/PyTorch to understand it fully
-- Protobuf: start with official codegen; long-term consider a hand-written Haskell parser
-
----
-
-## Immediate Next Steps
-
-1. Initialize the monorepo directory structure and `Makefile`
-2. Write the three Protobuf schemas in `schemas/`
-3. Stand up the `model-server` with a single `/complete` endpoint
-4. Stand up the Haskell proxy with pass-through + audit logging
-5. Wire up `docker-compose.yml`
-
-This gives a working end-to-end skeleton before any safety features are added — the right foundation to build every subsequent phase on top of.
+- Haskell proxy: `servant` for routing now; consider raw `warp` + manual routing later
+- SAE: reference implementation first; rewrite core in NumPy/PyTorch to understand it deeply
+- JSON Schema: migrate to Protobuf when cross-language serialisation becomes painful
