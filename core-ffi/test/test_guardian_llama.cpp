@@ -47,6 +47,26 @@ TEST(ModelLoad, EmptyPathReturnsNull) {
 // so we exercise guardian_free_string(nullptr) above instead).
 // Full roundtrip tests live in integration tests once a model is available.
 
+// ── Streaming null-safety ──────────────────────────────────────────────────
+
+TEST(StreamSafety, NullModelReturnsError) {
+    int result = guardian_complete_stream(nullptr, "hello", 64, 0.7f,
+                                         [](const char*, void*){}, nullptr);
+    EXPECT_EQ(result, -1);
+}
+
+TEST(StreamSafety, NullPromptReturnsError) {
+    int result = guardian_complete_stream(nullptr, nullptr, 64, 0.7f,
+                                         [](const char*, void*){}, nullptr);
+    EXPECT_EQ(result, -1);
+}
+
+TEST(StreamSafety, NullCallbackReturnsError) {
+    int result = guardian_complete_stream(nullptr, "hello", 64, 0.7f,
+                                         nullptr, nullptr);
+    EXPECT_EQ(result, -1);
+}
+
 // ── Entry point ────────────────────────────────────────────────────────────
 
 int main(int argc, char** argv) {

@@ -37,7 +37,8 @@ test-ffi:
 	cd core-ffi/build && cmake .. \
 	  -DCMAKE_INSTALL_PREFIX=../install \
 	  -DGUARDIAN_BUILD_TESTS=ON
-	cd core-ffi/build && make -j$$(nproc) test-guardian-ffi
+	cd core-ffi/build && make -j$$(nproc) guardian_llama test-guardian-ffi
+	cd core-ffi/build && cmake --install .
 	cd core-ffi/build && LD_LIBRARY_PATH="$(FFI_LIB_DIR)" ctest --output-on-failure
 
 # ── Haskell builds ───────────────────────────────────────────────────────────
@@ -75,7 +76,7 @@ test: test-ffi test-proxy test-inference
 
 ## Run proxy unit tests
 test-proxy:
-	cd proxy && stack test --coverage
+	cd proxy && stack test
 
 ## Run inference-server unit tests (sets LD_LIBRARY_PATH for the FFI shared libs)
 test-inference:

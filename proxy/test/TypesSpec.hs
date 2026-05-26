@@ -1,8 +1,9 @@
 module TypesSpec (spec) where
 
-import Data.Aeson  (decode, encode, eitherDecode)
-import Data.Either (isLeft)
-import Test.Hspec
+import           Data.Aeson           (Value (..), decode, encode, eitherDecode)
+import qualified Data.Aeson.KeyMap    as KM
+import           Data.Either          (isLeft)
+import           Test.Hspec
 
 import Proxy.Types
 
@@ -43,3 +44,19 @@ spec = describe "Proxy.Types" $ do
                 "hello" Nothing Nothing Nothing Nothing Nothing
       -- ToJSON is defined; just verify it produces non-empty output
       encode r `shouldNotBe` ""
+
+  describe "StreamToken" $ do
+    it "roundtrips a mid-stream token" $ do
+      let t = StreamToken "hello" False
+      decode (encode t) `shouldBe` Just t
+
+    it "roundtrips the done sentinel" $ do
+      let t = StreamToken "" True
+      decode (encode t) `shouldBe` Just t
+
+    it "uses 'token' and 'done' as JSON keys" $ do
+      case decode (encode (StreamToken "hi" False)) of
+        Just (Object m) -> do
+          KM.lookup "token" m `shouldBe` Just (String "hi")
+          KM.lookup "done"  m `shouldBe` Just (Bool False)
+        _ -> expectationFailure "expected JSON object"

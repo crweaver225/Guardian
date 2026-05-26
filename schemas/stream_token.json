@@ -1,0 +1,19 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "stream_token.json",
+  "title": "StreamToken",
+  "description": "One frame of a streaming completion response (NDJSON). The final frame has done=true and an empty token.",
+  "type": "object",
+  "required": ["token", "done"],
+  "properties": {
+    "token": {
+      "type": "string",
+      "description": "Decoded text piece for this token. Empty string on the done frame."
+    },
+    "done": {
+      "type": "boolean",
+      "description": "True on the final frame; false for all intermediate token frames."
+    }
+  },
+  "additionalProperties": false
+}

@@ -5,15 +5,17 @@ module InferenceServer.Model
   , freeModel
   , withModel
   , complete
+  , completeStream
   ) where
 
 import           Control.Concurrent  (MVar, newMVar, withMVar)
 import           Control.Exception   (Exception, bracket, throwIO)
+import           Control.Monad       (when)
 import           Data.Text           (Text)
 import qualified Data.Text           as T
 import           Foreign.C.String    (peekCString, withCString)
 import           Foreign.C.Types     (CFloat (..))
-import           Foreign.Ptr         (Ptr, nullPtr)
+import           Foreign.Ptr         (Ptr, freeHaskellFunPtr, nullPtr)
 
 import           InferenceServer.FFI
 
@@ -61,3 +63,23 @@ complete m prompt maxTokens temperature =
         text <- peekCString result
         c_guardian_free_string result
         pure (T.pack text)
+
+-- | Streaming completion: calls @onToken@ once per decoded token piece.
+-- Holds the MVar lock for the full duration of inference (llama_context is
+-- not thread-safe).  Throws 'InferenceError' if the C function returns -1.
+completeStream :: Model -> Text -> Int -> Double -> (Text -> IO ()) -> IO ()
+completeStream m prompt maxTokens temperature onToken =
+  withMVar (_lock m) $ \_ ->
+  withCString (T.unpack prompt) $ \cPrompt -> do
+    cb <- mkTokenCallback $ \cPiece _ -> do
+      piece <- peekCString cPiece
+      onToken (T.pack piece)
+    ret <- c_guardian_complete_stream
+             (_ptr m)
+             cPrompt
+             (fromIntegral maxTokens)
+             (CFloat (realToFrac temperature))
+             cb
+             nullPtr
+    freeHaskellFunPtr cb
+    when (ret /= 0) $ throwIO (InferenceError "guardian_complete_stream returned -1")

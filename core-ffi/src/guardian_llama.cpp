@@ -118,3 +118,59 @@ char* guardian_complete(
 void guardian_free_string(char* str) {
     free(str);
 }
+
+int guardian_complete_stream(
+    GuardianModel*          m,
+    const char*             prompt,
+    int                     max_tokens,
+    float                   temperature,
+    guardian_token_callback cb,
+    void*                   user_data)
+{
+    if (!m || !prompt || !cb) return -1;
+
+    const llama_vocab* vocab = llama_model_get_vocab(m->model);
+    const int n_ctx = llama_n_ctx(m->ctx);
+
+    std::vector<llama_token> tokens(n_ctx);
+    int n_prompt = llama_tokenize(
+        vocab,
+        prompt, static_cast<int32_t>(strlen(prompt)),
+        tokens.data(), static_cast<int32_t>(tokens.size()),
+        /*add_special=*/true,
+        /*parse_special=*/false
+    );
+    if (n_prompt < 0 || n_prompt >= n_ctx) return -1;
+    tokens.resize(n_prompt);
+
+    llama_sampler* smpl = llama_sampler_chain_init(llama_sampler_chain_default_params());
+    llama_sampler_chain_add(smpl, llama_sampler_init_temp(temperature));
+    llama_sampler_chain_add(smpl, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+
+    llama_memory_clear(llama_get_memory(m->ctx), false);
+
+    llama_batch batch = llama_batch_get_one(tokens.data(), n_prompt);
+    if (llama_decode(m->ctx, batch) != 0) {
+        llama_sampler_free(smpl);
+        return -1;
+    }
+
+    for (int i = 0; i < max_tokens; ++i) {
+        llama_token token = llama_sampler_sample(smpl, m->ctx, -1);
+        if (llama_vocab_is_eog(vocab, token)) break;
+
+        char piece[257];
+        int n_piece = llama_token_to_piece(vocab, token, piece, 256, 0, false);
+        if (n_piece > 0) {
+            piece[n_piece] = '\0';
+            cb(piece, user_data);
+        }
+
+        llama_batch next = llama_batch_get_one(&token, 1);
+        if (llama_decode(m->ctx, next) != 0) break;
+    }
+
+    llama_sampler_free(smpl);
+    llama_memory_clear(llama_get_memory(m->ctx), false);
+    return 0;
+}

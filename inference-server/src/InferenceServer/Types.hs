@@ -1,6 +1,7 @@
 module InferenceServer.Types
   ( ModelRequest (..)
   , ModelResponse (..)
+  , StreamToken (..)
   ) where
 
 import           Data.Aeson       (FromJSON (..), ToJSON (..), camelTo2, defaultOptions,
@@ -31,3 +32,17 @@ instance FromJSON ModelResponse where
 
 instance ToJSON ModelResponse where
   toJSON (ModelResponse t) = object ["text" .= t]
+
+-- | One frame of a streaming completion response.
+-- The final frame has @tokenDone = True@ and an empty @tokenContent@.
+data StreamToken = StreamToken
+  { tokenContent :: Text
+  , tokenDone    :: Bool
+  } deriving (Show, Eq, Generic)
+
+instance FromJSON StreamToken where
+  parseJSON = withObject "StreamToken" $ \o ->
+    StreamToken <$> o .: "token" <*> o .: "done"
+
+instance ToJSON StreamToken where
+  toJSON st = object ["token" .= tokenContent st, "done" .= tokenDone st]

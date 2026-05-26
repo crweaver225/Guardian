@@ -4,6 +4,7 @@ module Proxy.Types
   ( ModelRequest (..)
   , ModelResponse (..)
   , AuditRecord (..)
+  , StreamToken (..)
   ) where
 
 import           Data.Aeson       (FromJSON (..), ToJSON (..), camelTo2, defaultOptions,
@@ -52,3 +53,17 @@ data AuditRecord = AuditRecord
 
 instance ToJSON AuditRecord where
   toJSON = genericToJSON snakeOptions { fieldLabelModifier = drop 6 . camelTo2 '_' }
+
+-- | One frame of a streaming completion response (NDJSON).
+-- The final frame has @tokenDone = True@ and an empty @tokenContent@.
+data StreamToken = StreamToken
+  { tokenContent :: Text
+  , tokenDone    :: Bool
+  } deriving (Show, Eq, Generic)
+
+instance FromJSON StreamToken where
+  parseJSON = withObject "StreamToken" $ \o ->
+    StreamToken <$> o .: "token" <*> o .: "done"
+
+instance ToJSON StreamToken where
+  toJSON st = object ["token" .= tokenContent st, "done" .= tokenDone st]

@@ -40,3 +40,16 @@ spec = describe "HTTP API" $ do
           [("Content-Type", "application/json")]
           "not json"
           `shouldRespondWith` 400
+
+    describe "POST /complete/stream" $ do
+      it "returns 200 (streaming begins; inference error appears as empty stream)" $
+        request methodPost "/complete/stream"
+          [("Content-Type", "application/json")]
+          "{\"prompt\":\"hello\"}"
+          `shouldRespondWith` 200
+
+      it "returns 400 for a malformed request body" $
+        request methodPost "/complete/stream"
+          [("Content-Type", "application/json")]
+          "not json"
+          `shouldRespondWith` 400

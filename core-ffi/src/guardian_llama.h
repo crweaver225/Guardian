@@ -51,6 +51,28 @@ char* guardian_complete(
 
 void guardian_free_string(char* str);
 
+/*
+ * Token streaming callback.
+ * piece     — null-terminated UTF-8 text of the decoded token fragment.
+ * user_data — opaque pointer passed through from guardian_complete_stream.
+ */
+typedef void (*guardian_token_callback)(const char* piece, void* user_data);
+
+/*
+ * Run a completion, delivering tokens incrementally via callback.
+ * The callback fires once per decoded token piece in generation order.
+ * Returns 0 on success, -1 on error (null model/prompt/callback).
+ * Not thread-safe; serialise calls with the MVar in Haskell.
+ */
+int guardian_complete_stream(
+    GuardianModel*          model,
+    const char*             prompt,
+    int                     max_tokens,
+    float                   temperature,
+    guardian_token_callback cb,
+    void*                   user_data
+);
+
 #ifdef __cplusplus
 }
 #endif
