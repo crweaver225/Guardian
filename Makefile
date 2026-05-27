@@ -80,7 +80,7 @@ test-proxy:
 
 ## Run inference-server unit tests (sets LD_LIBRARY_PATH for the FFI shared libs)
 test-inference:
-	cd inference-server && LD_LIBRARY_PATH="$(FFI_LIB_DIR)" stack test --coverage
+	cd inference-server && LD_LIBRARY_PATH="$(FFI_LIB_DIR)" stack test
 
 ## Send a test prompt to the running proxy and print the JSON response
 smoke-test:

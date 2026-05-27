@@ -1,3 +1,5 @@
+{-# OPTIONS_GHC -Wno-unrecognised-pragmas #-}
+{-# HLINT ignore "Move guards forward" #-}
 module Proxy.Classifier
   ( Classifier (..)
   , loadClassifier
@@ -5,9 +7,10 @@ module Proxy.Classifier
   , tokenize
   ) where
 
-import           Data.Aeson          (FromJSON (..), withObject, (.:), (.:?), (.!=))
-import           Data.Char           (isAlphaNum)
-import qualified Data.Aeson          as Aeson
+import           Control.Exception    (IOException, try)
+import           Data.Aeson           (FromJSON (..), withObject, (.:), (.:?), (.!=))
+import           Data.Char            (isAlphaNum)
+import qualified Data.Aeson           as Aeson
 import qualified Data.ByteString.Lazy as LBS
 import qualified Data.IntMap.Strict  as IntMap
 import           Data.IntMap.Strict  (IntMap)
@@ -51,10 +54,12 @@ instance FromJSON Classifier where
 
 loadClassifier :: FilePath -> IO (Either String Classifier)
 loadClassifier path = do
-  bytes <- LBS.readFile path
-  pure $ case Aeson.eitherDecode bytes of
-    Left err  -> Left ("JSON parse error: " <> err)
-    Right clf -> Right clf
+  result <- try (LBS.readFile path) :: IO (Either IOException LBS.ByteString)
+  pure $ case result of
+    Left ex    -> Left ("Could not read file: " <> show ex)
+    Right bytes -> case Aeson.eitherDecode bytes of
+      Left err  -> Left ("JSON parse error: " <> err)
+      Right clf -> Right clf
 
 -- | Tokenise text to match sklearn's TfidfVectorizer defaults:
 -- lowercase, split on non-alphanumeric, keep tokens >= 2 chars, generate n-grams.
