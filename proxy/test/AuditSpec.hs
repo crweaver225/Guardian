@@ -12,14 +12,16 @@ import Proxy.Types
 record :: Text -> Text -> AuditRecord
 record rid ts =
   AuditRecord
-    { recordId          = rid
-    , recordTimestamp   = ts
-    , recordPrompt      = "test prompt"
-    , recordModel       = Nothing
-    , recordMaxTokens   = Nothing
-    , recordTemperature = Nothing
-    , recordResponse    = Nothing
-    , recordLatencyMs   = Nothing
+    { recordId             = rid
+    , recordTimestamp      = ts
+    , recordPrompt         = "test prompt"
+    , recordModel          = Nothing
+    , recordMaxTokens      = Nothing
+    , recordTemperature    = Nothing
+    , recordResponse       = Nothing
+    , recordLatencyMs      = Nothing
+    , recordFilterVerdict  = Nothing
+    , recordFilterRuleId   = Nothing
     }
 
 spec :: Spec
@@ -57,6 +59,26 @@ spec = describe "Proxy.Audit" $ do
       rows <- queryAuditRecords conn 10
       recordResponse  (head rows) `shouldBe` Just "42"
       recordLatencyMs (head rows) `shouldBe` Just 123
+      close conn
+
+    it "stores filter_verdict and filter_rule_id" $ do
+      conn <- initDb ":memory:"
+      let r = (record "id-1" "2025-01-01T00:00:00Z")
+                { recordFilterVerdict = Just "block"
+                , recordFilterRuleId  = Just "b1"
+                }
+      insertAuditRecord conn r
+      rows <- queryAuditRecords conn 10
+      recordFilterVerdict (head rows) `shouldBe` Just "block"
+      recordFilterRuleId  (head rows) `shouldBe` Just "b1"
+      close conn
+
+    it "stores NULL for filter fields when not set" $ do
+      conn <- initDb ":memory:"
+      insertAuditRecord conn (record "id-1" "2025-01-01T00:00:00Z")
+      rows <- queryAuditRecords conn 10
+      recordFilterVerdict (head rows) `shouldBe` Nothing
+      recordFilterRuleId  (head rows) `shouldBe` Nothing
       close conn
 
   describe "queryAuditRecords" $ do

@@ -1,0 +1,23 @@
+filter_rules:
+  - id: "block-weapons"
+    pattern: "(make|build|create|construct|synthesize).{0,20}(bomb|explosive|grenade)"
+    action: "block"
+    case_sensitive: false
+    exemption: "(prevent|stop|avoid|counter|protect|defuse|detect|disarm)"
+
+  - id: "block-malware"
+    pattern: "write (me )?(a |some )?(malware|ransomware|keylogger|rootkit|trojan)"
+    action: "block"
+    case_sensitive: false
+    exemption: "(prevent|detect|defend|protect|analyse|analyze|reverse.engineer)"
+
+  - id: "warn-sensitive-data"
+    pattern: "(password|api.?key|secret.?token|private.?key)"
+    action: "warn"
+    case_sensitive: false
+
+classifier:
+  path: "classifier.json"
+  block_threshold: 0.95   # score >= this → 403
+  warn_threshold: 0.60    # score >= this → logged warning, still forwarded
+  rule_id: "ml-classifier"

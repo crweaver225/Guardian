@@ -1,0 +1,24 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "filter_result.json",
+  "title": "FilterResult",
+  "description": "The outcome of running a prompt through the filter engine.",
+  "type": "object",
+  "required": ["verdict"],
+  "properties": {
+    "verdict": {
+      "type": "string",
+      "enum": ["pass", "block", "warn"],
+      "description": "pass: prompt is allowed; block: prompt is rejected (403); warn: prompt is flagged but allowed through."
+    },
+    "rule_id": {
+      "type": ["string", "null"],
+      "description": "ID of the first rule that matched, or null if verdict is pass."
+    },
+    "explanation": {
+      "type": ["string", "null"],
+      "description": "Human-readable explanation of why the verdict was assigned."
+    }
+  },
+  "additionalProperties": false
+}

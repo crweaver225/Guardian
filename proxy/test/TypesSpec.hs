@@ -38,11 +38,30 @@ spec = describe "Proxy.Types" $ do
       let r = ModelResponse "hi"
       encode r `shouldBe` "{\"text\":\"hi\"}"
 
+  describe "Verdict" $ do
+    it "serialises Pass to \"pass\"" $ do
+      encode Pass `shouldBe` "\"pass\""
+
+    it "serialises Block to \"block\"" $ do
+      encode Block `shouldBe` "\"block\""
+
+    it "serialises Warn to \"warn\"" $ do
+      encode Warn `shouldBe` "\"warn\""
+
+    it "roundtrips all three verdicts" $ do
+      decode (encode Pass)  `shouldBe` Just Pass
+      decode (encode Block) `shouldBe` Just Block
+      decode (encode Warn)  `shouldBe` Just Warn
+
+    it "rejects an unknown verdict string" $ do
+      (eitherDecode "\"unknown\"" :: Either String Verdict) `shouldSatisfy` isLeft
+
   describe "AuditRecord" $ do
     it "serialises without error" $ do
-      let r = AuditRecord "uuid-1" "2025-01-01T00:00:00Z"
+      let r = AuditRecord
+                "uuid-1" "2025-01-01T00:00:00Z"
                 "hello" Nothing Nothing Nothing Nothing Nothing
-      -- ToJSON is defined; just verify it produces non-empty output
+                Nothing Nothing
       encode r `shouldNotBe` ""
 
   describe "StreamToken" $ do
