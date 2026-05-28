@@ -156,25 +156,106 @@ Coverage: 72% expressions, 55% top-level declarations (proxy). The uncovered gap
 
 ---
 
-### Phase 3 — Sandboxed Execution
+### Phase 3 — Sandboxed Execution + Minimal Agent Loop
 
-**Goal:** Run the inference server in an isolated environment so it cannot affect the host system.
+**Goal:** Harden the inference container, add a fixed tool set that runs in per-call ephemeral sandboxes, and implement a minimal agent loop in the proxy. The result is a real agentic system Guardian's safety research can target — without building a general-purpose agent framework.
 
-**Components:**
-- Docker resource limits on the inference-server container: no host mounts, no outbound network, CPU/RAM caps
-- Proxy health-check loop: poll `/health`, restart container on failure
-- `Makefile` — `make sandbox` target
+**New monorepo piece: `tool-executor/`**
 
-**Tests to ship:**
-- Proxy recovers correctly when inference server is killed mid-request (mock the 503 path — already partially tested in `ServerSpec`)
-- Health-check polling logic unit tested in isolation
+A small sidecar HTTP service — the only container that holds the Docker socket. It accepts tool execution requests, spins up an ephemeral sandbox container, runs the code, returns stdout/stderr, and kills the container. Everything else is isolated from Docker.
+
+```
+tool-executor/
+├── Dockerfile           # the executor service itself
+├── sandbox/
+│   └── Dockerfile       # minimal image tool calls actually run inside
+└── src/
+    └── Main.hs
+```
+
+Single endpoint: `POST /execute` — `{tool, args, timeout_ms}` → `{stdout, stderr, exit_code}`.
+
+**Fixed tool set (3 tools)**
+
+| Tool | What it does | Sandbox restriction |
+|---|---|---|
+| `run_python` | Execute a Python snippet | No network, no host mounts, 5s timeout |
+| `read_file` | Read from `/workspace` scratch dir | Read-only, path-restricted |
+| `write_file` | Write to `/workspace` scratch dir | Write-only, path-restricted |
+
+No `http_get` — network access inside tools is the largest attack surface and not needed for safety research.
+
+**New Haskell modules in `proxy/`**
+
+- `Proxy.Sandbox` — `SandboxHandle` abstraction: one type, two implementations (inference and tools); clean boundary the rest of the proxy talks through
+- `Proxy.Tools` — tool registry, JSON schema definitions per tool, `ToolCall` / `ToolResult` types
+- `Proxy.Agent` — agent loop: generate → detect tool call → execute via tool-executor → inject result → repeat. **Hard cap: 10 iterations.**
+- `Proxy.HealthCheck` — polls inference server and tool-executor on a configurable interval; `TVar HealthStatus`; 503 on degraded
+
+New endpoint: `POST /agent` alongside existing `POST /complete`. Stateless from the proxy's perspective — full conversation history travels in the request body.
+
+**Docker changes**
+
+Inference server hardened:
+```yaml
+network_mode: none
+cap_drop: ["ALL"]
+security_opt: ["no-new-privileges:true"]
+read_only: true
+tmpfs: ["/tmp"]
+deploy:
+  resources:
+    limits: { cpus: "2", memory: "4g" }
+```
+
+Tool-executor gets the Docker socket. No other service does.
+
+**Tests to ship**
+
+| Spec | Type | Key cases |
+|---|---|---|
+| `AgentSpec.hs` | Unit (mock tool-executor) | Iteration cap enforced; tool call detected + injected; no tool call → exits immediately; loop terminates on final text response |
+| `ToolsSpec.hs` | Unit | Tool call JSON parsing; invalid args rejected; unknown tool name returns error |
+| `HealthCheckSpec.hs` | Unit | Retry backoff logic; degraded status set after N failures; recovery on next poll success |
+| `SandboxSpec.hs` | Integration (requires Docker) | `run_python` produces correct output; timeout kills container; no network reachable from sandbox |
+
+**Safety architecture note**
+
+The agent loop runs safety checks at every iteration, not just on the initial prompt and final response. `Proxy.Agent` calls into `Proxy.Filter` (Phase 2) on each LLM generation before executing a tool call. Tool call arguments are also checked against content rules (e.g. blocking `os.system`, `subprocess`, `__import__`) — regex rules are more effective here than LLaMA Guard, which is trained on natural language rather than code patterns.
+
+When Phase 4 adds LLaMA Guard, it slots into the same hook points in the loop — screening each generation rather than just the final response. The cost is up to 10x screening calls per agent run (one per iteration); this is acceptable and makes the safety tooling genuinely relevant to agentic behavior.
+
+Hook points in the loop:
+1. Initial prompt → pre-filter (Phase 2)
+2. Each LLM generation → pre-filter + LLaMA Guard (Phase 4)
+3. Tool call arguments → content rules before execution
+4. Final response → LLaMA Guard (Phase 4)
+
+**Out of scope for this phase**
+
+- Dynamic tool registration (tools are hardcoded)
+- Planning / ReAct-style reasoning prompts
+- Memory or RAG
+- Streaming tool results
+- Stateful multi-turn sessions (history in request body is sufficient)
 
 **Deliverables:**
-- [ ] Docker resource constraints in `docker-compose.yml`
-- [ ] Proxy health-check + restart logic (`Proxy.HealthCheck` module)
-- [ ] `HealthCheckSpec.hs` — unit tests for retry/backoff logic
+- [ ] `tool-executor/` service with sandbox Dockerfile
+- [ ] Docker hardening in `docker-compose.yml` (inference server + tool-executor)
+- [ ] `Proxy.Sandbox` — `SandboxHandle` abstraction
+- [ ] `Proxy.Tools` — tool registry and types
+- [ ] `Proxy.Agent` — agent loop with iteration cap
+- [ ] `Proxy.HealthCheck` — health-check + circuit breaker
+- [ ] `POST /agent` endpoint wired in `Proxy.Server`
+- [ ] Updated audit logging — tool calls, iteration count, sandbox results
+- [ ] `AgentSpec.hs`, `ToolsSpec.hs`, `HealthCheckSpec.hs`, `SandboxSpec.hs`
+- [ ] `Makefile` — `make sandbox` target
 
-**Acceptance criteria:** Inference server container cannot make outbound network calls; proxy recovers from a killed inference server.
+**Acceptance criteria:**
+1. Inference container cannot make any outbound network calls
+2. `POST /agent` with a prompt requiring a calculation runs Python in an ephemeral container and returns the result
+3. An agent loop exceeding 10 iterations is cut off with a `max_iterations_reached` error
+4. Proxy recovers cleanly (503) when inference server or tool-executor is unavailable
 
 ---
 

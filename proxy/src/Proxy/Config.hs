@@ -27,20 +27,37 @@ data ClassifierConfig = ClassifierConfig
   } deriving (Show)
 
 data Config = Config
-  { cfgPort        :: Int
-  , cfgModelServer :: String
-  , cfgDbPath      :: FilePath
-  , cfgFilterRules :: [FilterRule]
-  , cfgClassifier  :: Maybe ClassifierConfig
+  { cfgPort              :: Int
+  , cfgModelServer       :: String
+  , cfgDbPath            :: FilePath
+  , cfgFilterRules       :: [FilterRule]
+  , cfgClassifier        :: Maybe ClassifierConfig
+  , cfgToolExecutorUrl   :: Maybe String  -- Nothing = agent mode disabled
+  , cfgMaxAgentIter      :: Int
+  , cfgHealthIntervalMs  :: Int
   } deriving (Show)
 
 -- ---------------------------------------------------------------------------
 -- Internal YAML types
 -- ---------------------------------------------------------------------------
 
+data AgentYaml = AgentYaml
+  { ayToolExecutorUrl  :: Maybe String
+  , ayMaxIterations    :: Int
+  , ayHealthIntervalMs :: Int
+  }
+
+instance FromJSON AgentYaml where
+  parseJSON = withObject "AgentYaml" $ \o ->
+    AgentYaml
+      <$> o .:? "tool_executor_url"
+      <*> o .:? "max_iterations"    .!= 10
+      <*> o .:? "health_interval_ms" .!= 5000
+
 data FilterConfig = FilterConfig
   { filterConfigRules      :: [FilterRule]
   , filterConfigClassifier :: Maybe ClassifierYaml
+  , filterConfigAgent      :: Maybe AgentYaml
   }
 
 instance FromJSON FilterConfig where
@@ -48,6 +65,7 @@ instance FromJSON FilterConfig where
     FilterConfig
       <$> o .:  "filter_rules"
       <*> o .:? "classifier"
+      <*> o .:? "agent"
 
 data ClassifierYaml = ClassifierYaml
   { cyPath           :: FilePath
@@ -76,25 +94,29 @@ loadConfig = do
   rulesPath <- fromMaybe "config.yaml"           <$> lookupEnv "FILTER_CONFIG_PATH"
   fc        <- loadFilterConfig rulesPath
   mClf      <- maybe (pure Nothing) loadClassifierConfig (filterConfigClassifier fc)
+  let ay = filterConfigAgent fc
   pure Config
-    { cfgPort        = port
-    , cfgModelServer = modelSrv
-    , cfgDbPath      = dbPath
-    , cfgFilterRules = filterConfigRules fc
-    , cfgClassifier  = mClf
+    { cfgPort             = port
+    , cfgModelServer      = modelSrv
+    , cfgDbPath           = dbPath
+    , cfgFilterRules      = filterConfigRules fc
+    , cfgClassifier       = mClf
+    , cfgToolExecutorUrl  = ay >>= ayToolExecutorUrl
+    , cfgMaxAgentIter     = maybe 10   ayMaxIterations    ay
+    , cfgHealthIntervalMs = maybe 5000 ayHealthIntervalMs ay
     }
 
 loadFilterConfig :: FilePath -> IO FilterConfig
 loadFilterConfig path = do
   exists <- doesFileExist path
   if not exists
-    then pure (FilterConfig [] Nothing)
+    then pure (FilterConfig [] Nothing Nothing)
     else do
       result <- Yaml.decodeFileEither path
       case result of
         Left err -> do
           putStrLn $ "Warning: filter config parse error: " <> Yaml.prettyPrintParseException err
-          pure (FilterConfig [] Nothing)
+          pure (FilterConfig [] Nothing Nothing)
         Right fc -> pure fc
 
 loadClassifierConfig :: ClassifierYaml -> IO (Maybe ClassifierConfig)

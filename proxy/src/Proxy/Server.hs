@@ -4,10 +4,11 @@ module Proxy.Server
   ) where
 
 import           Control.Concurrent         (Chan, forkIO, newChan, readChan, writeChan)
+import           Control.Concurrent.STM     (TVar, newTVarIO, readTVarIO)
 import           Control.Exception          (SomeException, finally, try)
 import           Control.Monad              (unless, void)
 import           Control.Monad.IO.Class     (liftIO)
-import           Data.Aeson                 (eitherDecode, encode, object, (.=))
+import           Data.Aeson                 (eitherDecode, encode, object, toJSON, (.=))
 import qualified Data.ByteString            as BS
 import qualified Data.ByteString.Lazy.Char8 as LBS
 import           Data.IORef                 (modifyIORef', newIORef, readIORef)
@@ -26,29 +27,65 @@ import           Network.HTTP.Types         (hContentType)
 import           Servant
 import           Servant.Types.SourceT      (SourceT (..), StepT (..))
 
-import           Proxy.Audit                (insertAuditRecord, queryAuditRecords)
+import           Proxy.Agent                (AgentRequest (..), AgentResponse (..),
+                                             runAgent)
+import           Proxy.Audit                (insertAgentAuditRecord, insertAuditRecord,
+                                             queryAgentAuditRecords, queryAuditRecords)
 import           Proxy.Classifier           (scorePrompt)
 import           Proxy.Config               (ClassifierConfig (..), Config (..))
 import           Proxy.Filter               (runFilters)
-import           Proxy.Types                (AuditRecord (..), FilterResult (..),
-                                             ModelRequest (..), ModelResponse (..),
-                                             StreamToken (..), Verdict (..), verdictText)
+import           Proxy.HealthCheck          (HealthCheckConfig (..), HealthStatus (..),
+                                             startHealthCheck)
+import           Proxy.Sandbox              (mkSandbox)
+import           Proxy.Types                (AgentAuditRecord (..), AuditRecord (..),
+                                             FilterResult (..), ModelRequest (..),
+                                             ModelResponse (..), StreamToken (..),
+                                             Verdict (..), verdictText)
 
 type ProxyAPI
-  =    "complete"                 :> ReqBody '[JSON] ModelRequest :> Post '[JSON] ModelResponse
-  :<|> "complete" :> "stream"     :> ReqBody '[JSON] ModelRequest :> StreamPost NewlineFraming JSON (SourceT IO StreamToken)
-  :<|> "health"                   :> Get  '[JSON] Text
-  :<|> "audit"                    :> QueryParam "limit" Int :> Get '[JSON] [AuditRecord]
+  =    "complete"                :> ReqBody '[JSON] ModelRequest :> Post '[JSON] ModelResponse
+  :<|> "complete" :> "stream"    :> ReqBody '[JSON] ModelRequest :> StreamPost NewlineFraming JSON (SourceT IO StreamToken)
+  :<|> "agent"                   :> ReqBody '[JSON] AgentRequest :> Post '[JSON] AgentResponse
+  :<|> "health"                  :> Get  '[JSON] Text
+  :<|> "audit"                   :> QueryParam "limit" Int :> Get '[JSON] [AuditRecord]
+  :<|> "audit" :> "agent"        :> QueryParam "limit" Int :> Get '[JSON] [AgentAuditRecord]
 
-makeApp :: Config -> Connection -> Manager -> Application
-makeApp cfg conn mgr = serve (Proxy @ProxyAPI) (proxyServer cfg conn mgr)
+makeApp :: Config -> Connection -> Manager -> IO Application
+makeApp cfg conn mgr = do
+  -- Start health-check background thread for inference server
+  inferStatus <- newTVarIO Healthy
+  void $ startHealthCheck
+    HealthCheckConfig
+      { hcUrl        = cfgModelServer cfg
+      , hcIntervalMs = cfgHealthIntervalMs cfg
+      }
+    mgr inferStatus
 
-proxyServer :: Config -> Connection -> Manager -> Server ProxyAPI
-proxyServer cfg conn mgr
-  =    handleComplete       cfg conn mgr
-  :<|> handleCompleteStream cfg conn mgr
+  -- Start health-check for tool-executor if configured
+  toolStatus <- newTVarIO Healthy
+  case cfgToolExecutorUrl cfg of
+    Nothing  -> pure ()
+    Just url -> void $ startHealthCheck
+      HealthCheckConfig { hcUrl = url, hcIntervalMs = cfgHealthIntervalMs cfg }
+      mgr toolStatus
+
+  pure $ serve (Proxy @ProxyAPI)
+    (proxyServer cfg conn mgr inferStatus toolStatus)
+
+proxyServer
+  :: Config
+  -> Connection
+  -> Manager
+  -> TVar HealthStatus
+  -> TVar HealthStatus
+  -> Server ProxyAPI
+proxyServer cfg conn mgr inferStatus toolStatus
+  =    handleComplete       cfg conn mgr inferStatus
+  :<|> handleCompleteStream cfg conn mgr inferStatus
+  :<|> handleAgent          cfg conn mgr inferStatus toolStatus
   :<|> handleHealth
   :<|> handleAudit conn
+  :<|> handleAgentAudit conn
 
 handleHealth :: Handler Text
 handleHealth = pure "ok"
@@ -57,7 +94,11 @@ handleAudit :: Connection -> Maybe Int -> Handler [AuditRecord]
 handleAudit conn mlimit =
   liftIO $ queryAuditRecords conn (maybe 100 (min 1000) mlimit)
 
--- | Merge two FilterResults: Block beats Warn beats Pass; left side wins ties.
+handleAgentAudit :: Connection -> Maybe Int -> Handler [AgentAuditRecord]
+handleAgentAudit conn mlimit =
+  liftIO $ queryAgentAuditRecords conn (maybe 100 (min 1000) mlimit)
+
+-- | Merge two FilterResults: Block beats Warn beats Pass.
 mergeResults :: FilterResult -> FilterResult -> FilterResult
 mergeResults r1 r2 = case (frVerdict r1, frVerdict r2) of
   (Block, _) -> r1
@@ -66,7 +107,6 @@ mergeResults r1 r2 = case (frVerdict r1, frVerdict r2) of
   (_,  Warn) -> r2
   _          -> FilterResult Pass Nothing Nothing
 
--- | Apply the ML classifier (if loaded) and return a FilterResult.
 classifierResult :: Config -> ModelRequest -> FilterResult
 classifierResult cfg req = case cfgClassifier cfg of
   Nothing -> FilterResult Pass Nothing Nothing
@@ -79,75 +119,112 @@ classifierResult cfg req = case cfgClassifier cfg of
        then FilterResult Warn  (Just (ccRuleId cc)) (Just ("Classifier: " <> pct))
        else FilterResult Pass Nothing Nothing
 
--- | Combined filter: classifier first (semantic), then regex rules.
 applyFilters :: Config -> ModelRequest -> FilterResult
 applyFilters cfg req =
   mergeResults (classifierResult cfg req) (runFilters (cfgFilterRules cfg) req)
 
-handleComplete :: Config -> Connection -> Manager -> ModelRequest -> Handler ModelResponse
-handleComplete cfg conn mgr req = do
-  let filterResult = applyFilters cfg req
-  entryId   <- liftIO nextRandom
-  startTime <- liftIO getCurrentTime
-  case frVerdict filterResult of
-    Block -> do
-      liftIO $ writeAudit conn entryId startTime req Nothing (Just filterResult)
-      throwError err403
-        { errBody = encode $ object
-            [ "rule_id"     .= frRuleId filterResult
-            , "explanation" .= frExplanation filterResult
-            ]
-        }
-    _ -> do
-      result <- liftIO $ forwardToModelServer mgr (cfgModelServer cfg) req
-      case result of
-        Left err -> do
+handleComplete :: Config -> Connection -> Manager -> TVar HealthStatus -> ModelRequest -> Handler ModelResponse
+handleComplete cfg conn mgr inferStatus req = do
+  status <- liftIO $ readTVarIO inferStatus
+  case status of
+    Degraded -> throwError err503 { errBody = "Inference server unavailable" }
+    Healthy  -> do
+      let filterResult = applyFilters cfg req
+      entryId   <- liftIO nextRandom
+      startTime <- liftIO getCurrentTime
+      case frVerdict filterResult of
+        Block -> do
           liftIO $ writeAudit conn entryId startTime req Nothing (Just filterResult)
-          throwError err503 { errBody = LBS.pack err }
-        Right resp -> do
-          liftIO $ writeAudit conn entryId startTime req (Just (responseText resp)) (Just filterResult)
-          pure resp
-
-handleCompleteStream :: Config -> Connection -> Manager -> ModelRequest -> Handler (SourceT IO StreamToken)
-handleCompleteStream cfg conn mgr req = do
-  let filterResult = applyFilters cfg req
-  entryId   <- liftIO nextRandom
-  startTime <- liftIO getCurrentTime
-  case frVerdict filterResult of
-    Block -> do
-      liftIO $ writeAudit conn entryId startTime req Nothing (Just filterResult)
-      throwError err403
-        { errBody = encode $ object
-            [ "rule_id"     .= frRuleId filterResult
-            , "explanation" .= frExplanation filterResult
-            ]
-        }
-    _ -> do
-      initReq <- liftIO $ parseRequest (cfgModelServer cfg <> "/complete/stream")
-      let httpReq = initReq
-            { method         = "POST"
-            , requestBody    = RequestBodyLBS (encode req)
-            , requestHeaders = [(hContentType, "application/json")]
+          throwError err403
+            { errBody = encode $ object
+                [ "rule_id"     .= frRuleId filterResult
+                , "explanation" .= frExplanation filterResult
+                ]
             }
-      result <- liftIO $ try @SomeException (responseOpen httpReq mgr)
-      case result of
-        Left _ -> do
+        _ -> do
+          result <- liftIO $ forwardToModelServer mgr (cfgModelServer cfg) req
+          case result of
+            Left err -> do
+              liftIO $ writeAudit conn entryId startTime req Nothing (Just filterResult)
+              throwError err503 { errBody = LBS.pack err }
+            Right resp -> do
+              liftIO $ writeAudit conn entryId startTime req (Just (responseText resp)) (Just filterResult)
+              pure resp
+
+handleCompleteStream :: Config -> Connection -> Manager -> TVar HealthStatus -> ModelRequest -> Handler (SourceT IO StreamToken)
+handleCompleteStream cfg conn mgr inferStatus req = do
+  status <- liftIO $ readTVarIO inferStatus
+  case status of
+    Degraded -> throwError err503 { errBody = "Inference server unavailable" }
+    Healthy  -> do
+      let filterResult = applyFilters cfg req
+      entryId   <- liftIO nextRandom
+      startTime <- liftIO getCurrentTime
+      case frVerdict filterResult of
+        Block -> do
           liftIO $ writeAudit conn entryId startTime req Nothing (Just filterResult)
-          throwError err503 { errBody = "Model server unreachable" }
-        Right resp -> do
-          chan   <- liftIO newChan
-          accRef <- liftIO $ newIORef mempty
-          liftIO $ void $ forkIO $
-            drainNDJSONWith (responseBody resp) (\token -> do
-              unless (tokenDone token) $
-                modifyIORef' accRef (<> tokenContent token)
-              writeChan chan (Just token))
-            `finally` do
-              writeChan chan Nothing
-              responseClose resp
-              fullText <- readIORef accRef
-              writeAudit conn entryId startTime req (Just fullText) (Just filterResult)
-          return (chanSource chan)
+          throwError err403
+            { errBody = encode $ object
+                [ "rule_id"     .= frRuleId filterResult
+                , "explanation" .= frExplanation filterResult
+                ]
+            }
+        _ -> do
+          initReq <- liftIO $ parseRequest (cfgModelServer cfg <> "/complete/stream")
+          let httpReq = initReq
+                { method         = "POST"
+                , requestBody    = RequestBodyLBS (encode req)
+                , requestHeaders = [(hContentType, "application/json")]
+                }
+          result <- liftIO $ try @SomeException (responseOpen httpReq mgr)
+          case result of
+            Left _ -> do
+              liftIO $ writeAudit conn entryId startTime req Nothing (Just filterResult)
+              throwError err503 { errBody = "Model server unreachable" }
+            Right resp -> do
+              chan   <- liftIO newChan
+              accRef <- liftIO $ newIORef mempty
+              liftIO $ void $ forkIO $
+                drainNDJSONWith (responseBody resp) (\token -> do
+                  unless (tokenDone token) $
+                    modifyIORef' accRef (<> tokenContent token)
+                  writeChan chan (Just token))
+                `finally` do
+                  writeChan chan Nothing
+                  responseClose resp
+                  fullText <- readIORef accRef
+                  writeAudit conn entryId startTime req (Just fullText) (Just filterResult)
+              return (chanSource chan)
+
+handleAgent
+  :: Config
+  -> Connection
+  -> Manager
+  -> TVar HealthStatus
+  -> TVar HealthStatus
+  -> AgentRequest
+  -> Handler AgentResponse
+handleAgent cfg conn mgr inferStatus toolStatus req = do
+  iStatus <- liftIO $ readTVarIO inferStatus
+  case iStatus of
+    Degraded -> throwError err503 { errBody = "Inference server unavailable" }
+    Healthy  -> case cfgToolExecutorUrl cfg of
+      Nothing      -> throwError err501 { errBody = "Agent mode not configured (no tool_executor_url)" }
+      Just toolUrl -> do
+        tStatus <- liftIO $ readTVarIO toolStatus
+        case tStatus of
+          Degraded -> throwError err503 { errBody = "Tool executor unavailable" }
+          Healthy  -> do
+            entryId   <- liftIO nextRandom
+            startTime <- liftIO getCurrentTime
+            let sandbox = mkSandbox mgr (cfgModelServer cfg) toolUrl
+            resp <- liftIO $ runAgent (applyFilters cfg) sandbox req
+            liftIO $ writeAgentAudit conn entryId startTime req resp
+            pure resp
+
+-- ---------------------------------------------------------------------------
+-- HTTP / streaming helpers
+-- ---------------------------------------------------------------------------
 
 drainNDJSONWith :: IO BS.ByteString -> (StreamToken -> IO ()) -> IO ()
 drainNDJSONWith reader onToken = go BS.empty
@@ -194,6 +271,23 @@ writeAudit conn entryId startTime req mResponse mFilter = do
     , recordLatencyMs      = Just latencyMs
     , recordFilterVerdict  = fVerdict
     , recordFilterRuleId   = fRuleId
+    }
+
+writeAgentAudit :: Connection -> UUID -> UTCTime -> AgentRequest -> AgentResponse -> IO ()
+writeAgentAudit conn entryId startTime req resp = do
+  endTime <- getCurrentTime
+  let latencyMs = round (realToFrac (diffUTCTime endTime startTime) * 1000 :: Double)
+      ts        = T.pack $ formatTime defaultTimeLocale "%Y-%m-%dT%H:%M:%S%QZ" startTime
+  insertAgentAuditRecord conn AgentAuditRecord
+    { aarId          = toText entryId
+    , aarTimestamp   = ts
+    , aarPrompt      = agentPrompt req
+    , aarModel       = agentModel req
+    , aarIterations  = agentIterations resp
+    , aarTermination = toJSON (agentTermination resp)
+    , aarFinalText   = agentFinalText resp
+    , aarLatencyMs   = latencyMs
+    , aarSteps       = toJSON (agentSteps resp)
     }
 
 forwardToModelServer :: Manager -> String -> ModelRequest -> IO (Either String ModelResponse)

@@ -5,7 +5,6 @@ module Proxy.Filter
 
 import           Data.Aeson       (FromJSON (..), withObject, (.:), (.:?), (.!=))
 import           Data.List        (find)
-import           Data.Maybe       (maybe)
 import           Data.Text        (Text)
 import qualified Data.Text        as T
 import           Text.Regex.TDFA  ((=~))

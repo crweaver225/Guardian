@@ -1,5 +1,6 @@
 module AuditSpec (spec) where
 
+import Data.Aeson             (Value (..), object, toJSON, (.=))
 import Data.Text              (Text)
 import Data.Text qualified    as T
 import Database.SQLite.Simple (close)
@@ -26,6 +27,7 @@ record rid ts =
 
 spec :: Spec
 spec = describe "Proxy.Audit" $ do
+  agentAuditSpec
 
   describe "initDb" $ do
     it "creates the audit_log table (query returns empty list)" $ do
@@ -97,3 +99,79 @@ spec = describe "Proxy.Audit" $ do
       rows <- queryAuditRecords conn 3
       length rows `shouldBe` 3
       close conn
+
+-- ---------------------------------------------------------------------------
+-- agent_runs
+-- ---------------------------------------------------------------------------
+
+agentRecord :: Text -> Text -> AgentAuditRecord
+agentRecord rid ts = AgentAuditRecord
+  { aarId          = rid
+  , aarTimestamp   = ts
+  , aarPrompt      = "What is 2+2?"
+  , aarModel       = Nothing
+  , aarIterations  = 2
+  , aarTermination = object ["reason" .= ("final_response" :: Text)]
+  , aarFinalText   = Just "The answer is 4."
+  , aarLatencyMs   = 500
+  , aarSteps       = toJSON ([] :: [Value])
+  }
+
+agentAuditSpec :: Spec
+agentAuditSpec = describe "agent_runs" $ do
+
+  it "creates the agent_runs table (query returns empty list)" $ do
+    conn <- initDb ":memory:"
+    rows <- queryAgentAuditRecords conn 10
+    rows `shouldBe` []
+    close conn
+
+  it "stores and retrieves an agent run" $ do
+    conn <- initDb ":memory:"
+    insertAgentAuditRecord conn (agentRecord "run-1" "2025-01-01T00:00:00Z")
+    rows <- queryAgentAuditRecords conn 10
+    length rows `shouldBe` 1
+    aarId (head rows) `shouldBe` "run-1"
+    close conn
+
+  it "round-trips iterations, final_text, and latency_ms" $ do
+    conn <- initDb ":memory:"
+    let r = agentRecord "run-1" "2025-01-01T00:00:00Z"
+    insertAgentAuditRecord conn r
+    rows <- queryAgentAuditRecords conn 10
+    aarIterations (head rows) `shouldBe` 2
+    aarFinalText  (head rows) `shouldBe` Just "The answer is 4."
+    aarLatencyMs  (head rows) `shouldBe` 500
+    close conn
+
+  it "round-trips termination as JSON" $ do
+    conn <- initDb ":memory:"
+    insertAgentAuditRecord conn (agentRecord "run-1" "2025-01-01T00:00:00Z")
+    rows <- queryAgentAuditRecords conn 10
+    aarTermination (head rows) `shouldNotBe` Null
+    close conn
+
+  it "stores NULL for final_text when the run was blocked" $ do
+    conn <- initDb ":memory:"
+    let r = (agentRecord "run-1" "2025-01-01T00:00:00Z") { aarFinalText = Nothing }
+    insertAgentAuditRecord conn r
+    rows <- queryAgentAuditRecords conn 10
+    aarFinalText (head rows) `shouldBe` Nothing
+    close conn
+
+  it "returns runs newest-timestamp first" $ do
+    conn <- initDb ":memory:"
+    insertAgentAuditRecord conn (agentRecord "run-1" "2025-01-01T00:00:00Z")
+    insertAgentAuditRecord conn (agentRecord "run-2" "2025-01-02T00:00:00Z")
+    rows <- queryAgentAuditRecords conn 10
+    map aarId rows `shouldBe` ["run-2", "run-1"]
+    close conn
+
+  it "respects the limit parameter" $ do
+    conn <- initDb ":memory:"
+    mapM_ (\i -> insertAgentAuditRecord conn
+                   (agentRecord ("run-" <> T.pack (show i)) "2025-01-01T00:00:00Z"))
+          [1 .. 5 :: Int]
+    rows <- queryAgentAuditRecords conn 3
+    length rows `shouldBe` 3
+    close conn

@@ -13,6 +13,8 @@ main = do
   conn <- initDb (cfgDbPath cfg)
   mgr  <- newManager defaultManagerSettings
   putStrLn $ "Guardian Proxy listening on :" <> show (cfgPort cfg)
-  putStrLn $ "  → model server : " <> cfgModelServer cfg
-  putStrLn $ "  → audit db     : " <> cfgDbPath cfg
-  run (cfgPort cfg) (makeApp cfg conn mgr)
+  putStrLn $ "  → model server      : " <> cfgModelServer cfg
+  putStrLn $ "  → audit db          : " <> cfgDbPath cfg
+  putStrLn $ "  → tool executor     : " <> maybe "disabled" id (cfgToolExecutorUrl cfg)
+  app  <- makeApp cfg conn mgr
+  run (cfgPort cfg) app

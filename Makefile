@@ -1,8 +1,8 @@
 FFI_LIB_DIR := $(CURDIR)/core-ffi/install/lib
 
-.PHONY: all dev dev-local build build-ffi build-inference build-proxy \
-        run-inference run-proxy test test-proxy test-inference \
-        smoke-test audit clean stop help
+.PHONY: all dev dev-local build build-ffi build-inference build-proxy build-tool-executor \
+        run-inference run-proxy test test-proxy test-inference test-tool-executor \
+        smoke-test smoke-test-agent audit sandbox clean stop help
 
 # ── Docker targets ───────────────────────────────────────────────────────────
 
@@ -51,8 +51,12 @@ build-inference: build-ffi
 build-proxy:
 	cd proxy && stack build
 
+## Build the tool-executor service
+build-tool-executor:
+	cd tool-executor && stack build
+
 ## Build everything locally
-build: build-inference build-proxy
+build: build-inference build-proxy build-tool-executor
 
 # ── Local dev without Docker ─────────────────────────────────────────────────
 
@@ -71,8 +75,8 @@ dev-local:
 
 # ── Tests ────────────────────────────────────────────────────────────────────
 
-## Run all unit tests (C++ FFI + proxy + inference-server)
-test: test-ffi test-proxy test-inference
+## Run all unit tests (C++ FFI + proxy + inference-server + tool-executor)
+test: test-ffi test-proxy test-inference test-tool-executor
 
 ## Run proxy unit tests
 test-proxy:
@@ -82,6 +86,10 @@ test-proxy:
 test-inference:
 	cd inference-server && LD_LIBRARY_PATH="$(FFI_LIB_DIR)" stack test
 
+## Run tool-executor unit tests
+test-tool-executor:
+	cd tool-executor && stack test
+
 ## Send a test prompt to the running proxy and print the JSON response
 smoke-test:
 	@curl -s -X POST http://localhost:8000/complete \
@@ -90,6 +98,17 @@ smoke-test:
 	@echo ""
 	@curl -s http://localhost:8000/health
 	@echo ""
+
+## Send a test agent request (requires full stack running)
+smoke-test-agent:
+	@curl -s -X POST http://localhost:8000/agent \
+	  -H 'Content-Type: application/json' \
+	  -d '{"prompt":"What is 2+2? Use the run_python tool.","max_tokens":256}' | python3 -m json.tool
+	@echo ""
+
+## Build the sandbox image used by the tool-executor
+sandbox:
+	docker build -t guardian-sandbox tool-executor/sandbox/
 
 ## Fetch the 10 most recent audit log entries
 audit:
@@ -106,6 +125,7 @@ fmt:
 clean: clean-ffi
 	cd proxy && stack clean
 	cd inference-server && stack clean
+	cd tool-executor && stack clean
 
 help:
 	@grep -E '^##' Makefile | sed 's/^## //'

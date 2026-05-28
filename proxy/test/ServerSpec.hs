@@ -16,11 +16,14 @@ import           Proxy.Types          (Verdict (..), recordFilterVerdict, record
 -- | Config with no filter rules — used for baseline tests.
 testConfig :: Config
 testConfig = Config
-  { cfgPort        = 8000
-  , cfgModelServer = "http://127.0.0.1:19999"
-  , cfgDbPath      = ":memory:"
-  , cfgFilterRules = []
-  , cfgClassifier  = Nothing
+  { cfgPort             = 8000
+  , cfgModelServer      = "http://127.0.0.1:19999"
+  , cfgDbPath           = ":memory:"
+  , cfgFilterRules      = []
+  , cfgClassifier       = Nothing
+  , cfgToolExecutorUrl  = Nothing
+  , cfgMaxAgentIter     = 10
+  , cfgHealthIntervalMs = 60000
   }
 
 -- | Config with a block rule on "forbidden" and a warn rule on "caution".
@@ -41,7 +44,7 @@ spec = describe "HTTP API" $ do
   -- -----------------------------------------------------------------
   -- Baseline tests (no filter rules)
   -- -----------------------------------------------------------------
-  with (pure (makeApp testConfig conn mgr)) $ do
+  with (makeApp testConfig conn mgr) $ do
 
     describe "GET /health" $ do
       it "returns 200" $
@@ -91,7 +94,7 @@ spec = describe "HTTP API" $ do
   -- -----------------------------------------------------------------
   -- Filter integration tests
   -- -----------------------------------------------------------------
-  with (pure (makeApp filteredConfig filterConn mgr)) $ do
+  with (makeApp filteredConfig filterConn mgr) $ do
 
     describe "POST /complete — filter blocking" $ do
 

@@ -4,18 +4,50 @@ services:
 
   inference-server:
     build:
-      context: .                              # repo root — needed for core-ffi + inference-server
+      context: .
       dockerfile: inference-server/Dockerfile
-    ports:
-      - "8001:8001"
     volumes:
-      - ./models:/models:ro                  # place .gguf files here
+      - ./models:/models:ro
     environment:
       INFERENCE_PORT: "8001"
       MODEL_PATH: "/models/model.gguf"
       N_CTX: "2048"
+    # Hardened: isolated to internal network (no outbound internet),
+    # all capabilities dropped, read-only root filesystem.
+    networks:
+      - guardian-internal
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp
+    deploy:
+      resources:
+        limits:
+          cpus: "2"
+          memory: "4g"
+
+  tool-executor:
+    build:
+      context: ./tool-executor
+    ports:
+      - "8002:8002"
+    environment:
+      TOOL_EXECUTOR_PORT: "8002"
+      WORKSPACE_DIR: "/workspace"
+    volumes:
+      - tool-workspace:/workspace
+      # Docker socket: tool-executor is the ONLY service with this access
+      - /var/run/docker.sock:/var/run/docker.sock
     networks:
       - guardian
+    deploy:
+      resources:
+        limits:
+          cpus: "1"
+          memory: "512m"
 
   proxy:
     build:
@@ -25,17 +57,31 @@ services:
     environment:
       PROXY_PORT: "8000"
       MODEL_SERVER_URL: "http://inference-server:8001"
+      TOOL_EXECUTOR_URL: "http://tool-executor:8002"
       AUDIT_DB_PATH: "/data/audit.db"
+      FILTER_CONFIG_PATH: "/config/config.yaml"
     volumes:
       - proxy-data:/data
+      - ./proxy/config.yaml:/config/config.yaml:ro
     depends_on:
       - inference-server
+      - tool-executor
+    # Proxy sits on both networks: reaches inference-server via internal,
+    # reaches tool-executor via guardian.
     networks:
+      - guardian-internal
       - guardian
 
 networks:
+  # Internal network: no outbound internet access.
+  # Inference server is isolated here — it can only talk to the proxy.
+  guardian-internal:
+    driver: bridge
+    internal: true
+  # Regular network for proxy ↔ tool-executor and external client access.
   guardian:
     driver: bridge
 
 volumes:
   proxy-data:
+  tool-workspace:

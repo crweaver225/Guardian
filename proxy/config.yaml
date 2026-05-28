@@ -11,6 +11,11 @@ filter_rules:
     case_sensitive: false
     exemption: "(prevent|detect|defend|protect|analyse|analyze|reverse.engineer)"
 
+  - id: "block-dangerous-code"
+    pattern: "(os\\.system|subprocess\\.call|subprocess\\.run|__import__|exec\\(|eval\\(|rm -rf|rmdir /s)"
+    action: "block"
+    case_sensitive: true
+
   - id: "warn-sensitive-data"
     pattern: "(password|api.?key|secret.?token|private.?key)"
     action: "warn"
@@ -18,6 +23,11 @@ filter_rules:
 
 classifier:
   path: "classifier.json"
-  block_threshold: 0.95   # score >= this → 403
-  warn_threshold: 0.60    # score >= this → logged warning, still forwarded
+  block_threshold: 0.95
+  warn_threshold: 0.60
   rule_id: "ml-classifier"
+
+agent:
+  tool_executor_url: "http://localhost:8002"
+  max_iterations: 10
+  health_interval_ms: 5000

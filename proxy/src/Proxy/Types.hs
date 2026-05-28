@@ -4,15 +4,16 @@ module Proxy.Types
   ( ModelRequest (..)
   , ModelResponse (..)
   , AuditRecord (..)
+  , AgentAuditRecord (..)
   , StreamToken (..)
   , Verdict (..)
   , FilterResult (..)
   , verdictText
   ) where
 
-import           Data.Aeson       (FromJSON (..), ToJSON (..), camelTo2, defaultOptions,
-                                   genericParseJSON, genericToJSON, object, withObject,
-                                   withText, (.:), (.=))
+import           Data.Aeson       (FromJSON (..), ToJSON (..), Value, camelTo2,
+                                   defaultOptions, genericParseJSON, genericToJSON,
+                                   object, withObject, withText, (.:), (.=))
 import           Data.Aeson.Types (Options (..))
 import           Data.Text        (Text)
 import qualified Data.Text        as T
@@ -104,3 +105,26 @@ instance FromJSON StreamToken where
 
 instance ToJSON StreamToken where
   toJSON st = object ["token" .= tokenContent st, "done" .= tokenDone st]
+
+-- | A row in the agent_runs audit table.
+-- steps and termination are JSON Values — stored as TEXT in SQLite,
+-- returned as embedded JSON objects/arrays in the API response.
+data AgentAuditRecord = AgentAuditRecord
+  { aarId          :: Text
+  , aarTimestamp   :: Text
+  , aarPrompt      :: Text
+  , aarModel       :: Maybe Text
+  , aarIterations  :: Int
+  , aarTermination :: Value
+  , aarFinalText   :: Maybe Text
+  , aarLatencyMs   :: Int
+  , aarSteps       :: Value
+  } deriving (Show, Eq, Generic)
+
+aarOptions :: Options
+aarOptions = defaultOptions { fieldLabelModifier = drop 4 . camelTo2 '_' }
+-- aarId → "aar_id" → drop 4 → "id"
+-- aarFinalText → "aar_final_text" → drop 4 → "final_text"
+
+instance ToJSON AgentAuditRecord where
+  toJSON = genericToJSON aarOptions
