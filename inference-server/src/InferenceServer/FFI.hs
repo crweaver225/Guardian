@@ -6,6 +6,7 @@ module InferenceServer.FFI
   , c_guardian_model_load
   , c_guardian_model_free
   , c_guardian_complete
+  , c_guardian_screen
   , c_guardian_free_string
   , mkTokenCallback
   , c_guardian_complete_stream
@@ -34,6 +35,11 @@ foreign import ccall "guardian_model_free"
 -- Returns a malloc'd C string; must be freed with c_guardian_free_string.
 foreign import ccall "guardian_complete"
   c_guardian_complete :: Ptr GuardianModel -> CString -> CInt -> CFloat -> IO CString
+
+-- | Classifier-mode completion: parse_special=true, add_special=false.
+-- Use this for pre-formatted guard prompts (LLaMA Guard 3).
+foreign import ccall "guardian_screen"
+  c_guardian_screen :: Ptr GuardianModel -> CString -> CInt -> CFloat -> IO CString
 
 foreign import ccall "guardian_free_string"
   c_guardian_free_string :: CString -> IO ()

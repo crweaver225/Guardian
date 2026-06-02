@@ -31,3 +31,12 @@ agent:
   tool_executor_url: "http://localhost:8002"
   max_iterations: 10
   health_interval_ms: 5000
+
+# Response screening via LLaMA Guard 3 8B loaded in the inference server.
+# Set GUARD_MODEL_PATH on the inference server to activate the guard model.
+# mode: hard_block (default) — unsafe responses return 403 to the caller
+# mode: warn_only            — unsafe responses pass through but are logged
+#
+screener:
+  url: "http://localhost:8001"
+  mode: "hard_block"

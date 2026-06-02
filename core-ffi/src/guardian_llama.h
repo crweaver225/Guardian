@@ -52,6 +52,25 @@ char* guardian_complete(
 void guardian_free_string(char* str);
 
 /*
+ * Run a completion for a pre-formatted classifier prompt (e.g. LLaMA Guard 3).
+ *
+ * Differs from guardian_complete in two ways:
+ *   - parse_special=true  so that <|begin_of_text|>, <|start_header_id|>, etc.
+ *                         are tokenised as actual special tokens, not literal text.
+ *   - add_special=false   because the caller's prompt already includes the BOS
+ *                         token explicitly.
+ *
+ * Returns a heap-allocated C string owned by the caller.
+ * Free it with guardian_free_string().  Returns NULL on error.
+ */
+char* guardian_screen(
+    GuardianModel* model,
+    const char*    prompt,
+    int            max_tokens,
+    float          temperature
+);
+
+/*
  * Token streaming callback.
  * piece     — null-terminated UTF-8 text of the decoded token fragment.
  * user_data — opaque pointer passed through from guardian_complete_stream.

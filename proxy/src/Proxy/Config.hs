@@ -14,6 +14,7 @@ import           Text.Read           (readMaybe)
 
 import           Proxy.Classifier    (Classifier, loadClassifier)
 import           Proxy.Filter        (FilterRule)
+import           Proxy.Screen        (ScreenConfig (..), ScreenMode (..))
 
 -- ---------------------------------------------------------------------------
 -- Public config types
@@ -35,6 +36,7 @@ data Config = Config
   , cfgToolExecutorUrl   :: Maybe String  -- Nothing = agent mode disabled
   , cfgMaxAgentIter      :: Int
   , cfgHealthIntervalMs  :: Int
+  , cfgScreener          :: Maybe ScreenConfig  -- Nothing = screening disabled
   } deriving (Show)
 
 -- ---------------------------------------------------------------------------
@@ -58,6 +60,7 @@ data FilterConfig = FilterConfig
   { filterConfigRules      :: [FilterRule]
   , filterConfigClassifier :: Maybe ClassifierYaml
   , filterConfigAgent      :: Maybe AgentYaml
+  , filterConfigScreener   :: Maybe ScreenerYaml
   }
 
 instance FromJSON FilterConfig where
@@ -66,6 +69,18 @@ instance FromJSON FilterConfig where
       <$> o .:  "filter_rules"
       <*> o .:? "classifier"
       <*> o .:? "agent"
+      <*> o .:? "screener"
+
+data ScreenerYaml = ScreenerYaml
+  { syUrl  :: String
+  , syMode :: Text
+  }
+
+instance FromJSON ScreenerYaml where
+  parseJSON = withObject "ScreenerYaml" $ \o ->
+    ScreenerYaml
+      <$> o .:  "url"
+      <*> o .:? "mode" .!= "hard_block"
 
 data ClassifierYaml = ClassifierYaml
   { cyPath           :: FilePath
@@ -95,6 +110,7 @@ loadConfig = do
   fc        <- loadFilterConfig rulesPath
   mClf      <- maybe (pure Nothing) loadClassifierConfig (filterConfigClassifier fc)
   let ay = filterConfigAgent fc
+      msc = filterConfigScreener fc >>= parseScreenerYaml
   pure Config
     { cfgPort             = port
     , cfgModelServer      = modelSrv
@@ -104,20 +120,29 @@ loadConfig = do
     , cfgToolExecutorUrl  = ay >>= ayToolExecutorUrl
     , cfgMaxAgentIter     = maybe 10   ayMaxIterations    ay
     , cfgHealthIntervalMs = maybe 5000 ayHealthIntervalMs ay
+    , cfgScreener         = msc
     }
 
 loadFilterConfig :: FilePath -> IO FilterConfig
 loadFilterConfig path = do
   exists <- doesFileExist path
   if not exists
-    then pure (FilterConfig [] Nothing Nothing)
+    then pure (FilterConfig [] Nothing Nothing Nothing)
     else do
       result <- Yaml.decodeFileEither path
       case result of
         Left err -> do
           putStrLn $ "Warning: filter config parse error: " <> Yaml.prettyPrintParseException err
-          pure (FilterConfig [] Nothing Nothing)
+          pure (FilterConfig [] Nothing Nothing Nothing)
         Right fc -> pure fc
+
+parseScreenerYaml :: ScreenerYaml -> Maybe ScreenConfig
+parseScreenerYaml sy = Just ScreenConfig
+  { scUrl  = syUrl sy
+  , scMode = case syMode sy of
+               "warn_only" -> WarnOnly
+               _           -> HardBlock
+  }
 
 loadClassifierConfig :: ClassifierYaml -> IO (Maybe ClassifierConfig)
 loadClassifierConfig cy = do

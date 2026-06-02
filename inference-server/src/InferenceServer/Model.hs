@@ -6,6 +6,7 @@ module InferenceServer.Model
   , withModel
   , complete
   , completeStream
+  , screenComplete
   ) where
 
 import           Control.Concurrent  (MVar, newMVar, withMVar)
@@ -59,6 +60,24 @@ complete m prompt maxTokens temperature =
         (CFloat (realToFrac temperature))
     if result == nullPtr
       then throwIO (InferenceError "guardian_complete returned NULL")
+      else do
+        text <- peekCString result
+        c_guardian_free_string result
+        pure (T.pack text)
+
+-- | Classifier-mode completion for pre-formatted guard prompts.
+-- Uses parse_special=true so that <|begin_of_text|> etc. are real tokens.
+screenComplete :: Model -> Text -> Int -> IO Text
+screenComplete m prompt maxTokens =
+  withMVar (_lock m) $ \_ -> do
+    result <- withCString (T.unpack prompt) $ \p ->
+      c_guardian_screen
+        (_ptr m)
+        p
+        (fromIntegral maxTokens)
+        (CFloat 0.0)
+    if result == nullPtr
+      then throwIO (InferenceError "guardian_screen returned NULL")
       else do
         text <- peekCString result
         c_guardian_free_string result

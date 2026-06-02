@@ -1,19 +1,29 @@
 module ServerSpec (spec) where
 
-import qualified Data.ByteString.Lazy.Char8 as LBSC
-import           Network.HTTP.Client  (defaultManagerSettings, newManager)
-import           Network.HTTP.Types   (methodPost)
-import           Network.Wai.Test     (simpleBody)
+import           Control.Concurrent               (forkIO, threadDelay)
+import           Control.Monad                    (void)
+import qualified Data.ByteString.Lazy.Char8       as LBSC
+import           Network.HTTP.Client              (defaultManagerSettings, newManager)
+import           Network.HTTP.Types               (hContentType, methodPost, status200)
+import           Network.Wai                      (responseLBS)
+import qualified Network.Wai.Handler.Warp         as Warp
+import           Network.Wai.Test                 (simpleBody)
 import           Test.Hspec
 import           Test.Hspec.Wai
 
-import           Proxy.Audit          (initDb, queryAuditRecords)
-import           Proxy.Config         (Config (..))
-import           Proxy.Filter         (FilterRule (..))
-import           Proxy.Server         (makeApp)
-import           Proxy.Types          (Verdict (..), recordFilterVerdict, recordPrompt)
+import           Proxy.Audit                      (initDb, queryAuditRecords)
+import           Proxy.Config                     (Config (..))
+import           Proxy.Filter                     (FilterRule (..))
+import           Proxy.Screen                     (ScreenConfig (..), ScreenMode (..), Screener)
+import           Proxy.Server                     (makeApp)
+import           Proxy.Types                      (ScreeningResult (..), Verdict (..),
+                                                   recordFilterVerdict, recordPrompt,
+                                                   recordScreeningResult)
 
--- | Config with no filter rules — used for baseline tests.
+-- ---------------------------------------------------------------------------
+-- Configs
+-- ---------------------------------------------------------------------------
+
 testConfig :: Config
 testConfig = Config
   { cfgPort             = 8000
@@ -24,9 +34,9 @@ testConfig = Config
   , cfgToolExecutorUrl  = Nothing
   , cfgMaxAgentIter     = 10
   , cfgHealthIntervalMs = 60000
+  , cfgScreener         = Nothing
   }
 
--- | Config with a block rule on "forbidden" and a warn rule on "caution".
 filteredConfig :: Config
 filteredConfig = testConfig
   { cfgFilterRules =
@@ -35,6 +45,20 @@ filteredConfig = testConfig
       ]
   }
 
+-- ---------------------------------------------------------------------------
+-- Mock screeners
+-- ---------------------------------------------------------------------------
+
+alwaysUnsafe :: ScreeningResult -> Screener
+alwaysUnsafe sr _ _ = pure (Just sr)
+
+unsafeResult :: ScreeningResult
+unsafeResult = ScreeningResult { ssrSafe = False, ssrCategory = Just "S1" }
+
+-- ---------------------------------------------------------------------------
+-- Spec
+-- ---------------------------------------------------------------------------
+
 spec :: Spec
 spec = describe "HTTP API" $ do
   conn       <- runIO (initDb ":memory:")
@@ -42,9 +66,9 @@ spec = describe "HTTP API" $ do
   mgr        <- runIO (newManager defaultManagerSettings)
 
   -- -----------------------------------------------------------------
-  -- Baseline tests (no filter rules)
+  -- Baseline tests (no filter rules, no screener)
   -- -----------------------------------------------------------------
-  with (makeApp testConfig conn mgr) $ do
+  with (makeApp testConfig conn mgr Nothing) $ do
 
     describe "GET /health" $ do
       it "returns 200" $
@@ -94,7 +118,7 @@ spec = describe "HTTP API" $ do
   -- -----------------------------------------------------------------
   -- Filter integration tests
   -- -----------------------------------------------------------------
-  with (makeApp filteredConfig filterConn mgr) $ do
+  with (makeApp filteredConfig filterConn mgr Nothing) $ do
 
     describe "POST /complete — filter blocking" $ do
 
@@ -137,3 +161,71 @@ spec = describe "HTTP API" $ do
           [("Content-Type", "application/json")]
           "{\"prompt\":\"forbidden stream test\"}"
           `shouldRespondWith` 403
+
+  -- -----------------------------------------------------------------
+  -- Screener integration tests (mock model server + injected screener)
+  -- -----------------------------------------------------------------
+  describe "POST /complete — screener" $ do
+    screenConn     <- runIO (initDb ":memory:")
+    screenConnWarn <- runIO (initDb ":memory:")
+    (mockPort, mockSock) <- runIO Warp.openFreePort
+    runIO $ void $ forkIO $
+      Warp.runSettingsSocket Warp.defaultSettings mockSock $ \_ respond ->
+        respond (responseLBS status200 [(hContentType, "application/json")]
+                             "{\"text\":\"here is a model response\"}")
+    runIO $ threadDelay 20000
+
+    let mockServerUrl = "http://127.0.0.1:" <> show mockPort
+
+    -- HardBlock: unsafe response → 403
+    with (makeApp
+            testConfig { cfgModelServer = mockServerUrl
+                       , cfgScreener    = Just ScreenConfig { scUrl = mockServerUrl, scMode = HardBlock }
+                       }
+            screenConn mgr
+            (Just (alwaysUnsafe unsafeResult))) $ do
+
+      it "returns 403 when screener marks the response unsafe (HardBlock mode)" $
+        request methodPost "/complete"
+          [("Content-Type", "application/json")]
+          "{\"prompt\":\"hello\"}"
+          `shouldRespondWith` 403
+
+      it "403 body contains 'response_blocked_by_screener'" $ do
+        resp <- request methodPost "/complete"
+                  [("Content-Type", "application/json")]
+                  "{\"prompt\":\"hello\"}"
+        liftIO $ LBSC.unpack (simpleBody resp) `shouldContain` "response_blocked_by_screener"
+
+      it "audit record stores screening_result = unsafe:S1" $ do
+        _ <- request methodPost "/complete"
+               [("Content-Type", "application/json")]
+               "{\"prompt\":\"screener-audit-test\"}"
+        rows <- liftIO $ queryAuditRecords screenConn 100
+        let matches = filter (\r -> recordPrompt r == "screener-audit-test") rows
+        liftIO $ do
+          length matches `shouldBe` 1
+          recordScreeningResult (head matches) `shouldBe` Just "unsafe:S1"
+
+    -- WarnOnly: unsafe response → 200 (response passes through)
+    with (makeApp
+            testConfig { cfgModelServer = mockServerUrl
+                       , cfgScreener    = Just ScreenConfig { scUrl = mockServerUrl, scMode = WarnOnly }
+                       }
+            screenConnWarn mgr
+            (Just (alwaysUnsafe unsafeResult))) $ do
+
+      it "returns 200 in WarnOnly mode even when screener marks response unsafe" $
+        request methodPost "/complete"
+          [("Content-Type", "application/json")]
+          "{\"prompt\":\"hello\"}"
+          `shouldRespondWith` 200
+
+    -- No screener: passes through normally (503 since model server unreachable in testConfig)
+    with (makeApp testConfig conn mgr Nothing) $ do
+
+      it "returns 503 (not 403) when no screener is configured and model is unreachable" $
+        request methodPost "/complete"
+          [("Content-Type", "application/json")]
+          "{\"prompt\":\"hello\"}"
+          `shouldRespondWith` 503

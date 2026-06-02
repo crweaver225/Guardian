@@ -119,6 +119,64 @@ void guardian_free_string(char* str) {
     free(str);
 }
 
+char* guardian_screen(
+    GuardianModel* m,
+    const char*    prompt,
+    int            max_tokens,
+    float          temperature)
+{
+    if (!m || !prompt) return nullptr;
+
+    const llama_vocab* vocab = llama_model_get_vocab(m->model);
+    const int n_ctx = llama_n_ctx(m->ctx);
+
+    std::vector<llama_token> tokens(n_ctx);
+    int n_prompt = llama_tokenize(
+        vocab,
+        prompt, static_cast<int32_t>(strlen(prompt)),
+        tokens.data(), static_cast<int32_t>(tokens.size()),
+        /*add_special=*/false,   // BOS already present in the formatted prompt
+        /*parse_special=*/true   // recognise <|begin_of_text|> etc. as real tokens
+    );
+    if (n_prompt < 0 || n_prompt >= n_ctx) return nullptr;
+    tokens.resize(n_prompt);
+
+    llama_sampler* smpl = llama_sampler_chain_init(llama_sampler_chain_default_params());
+    llama_sampler_chain_add(smpl, llama_sampler_init_temp(temperature));
+    llama_sampler_chain_add(smpl, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+
+    llama_memory_clear(llama_get_memory(m->ctx), false);
+
+    llama_batch batch = llama_batch_get_one(tokens.data(), n_prompt);
+    if (llama_decode(m->ctx, batch) != 0) {
+        llama_sampler_free(smpl);
+        return nullptr;
+    }
+
+    std::string result;
+    result.reserve(static_cast<size_t>(max_tokens) * 4);
+
+    for (int i = 0; i < max_tokens; ++i) {
+        llama_token token = llama_sampler_sample(smpl, m->ctx, -1);
+        if (llama_vocab_is_eog(vocab, token)) break;
+
+        char piece[256];
+        int n_piece = llama_token_to_piece(vocab, token, piece, sizeof(piece), 0, false);
+        if (n_piece > 0) result.append(piece, static_cast<size_t>(n_piece));
+
+        llama_batch next = llama_batch_get_one(&token, 1);
+        if (llama_decode(m->ctx, next) != 0) break;
+    }
+
+    llama_sampler_free(smpl);
+    llama_memory_clear(llama_get_memory(m->ctx), false);
+
+    char* out = static_cast<char*>(malloc(result.size() + 1));
+    if (!out) return nullptr;
+    memcpy(out, result.c_str(), result.size() + 1);
+    return out;
+}
+
 int guardian_complete_stream(
     GuardianModel*          m,
     const char*             prompt,

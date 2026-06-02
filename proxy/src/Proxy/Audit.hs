@@ -14,7 +14,8 @@ import           Data.Text                   (Text)
 import qualified Data.Text.Encoding          as TE
 import           Database.SQLite.Simple      (Connection, FromRow (..), Only (..),
                                               Query, execute, execute_, field,
-                                              open, query)
+                                              open, query, (:.)(..))
+
 
 import           Proxy.Types                 (AgentAuditRecord (..), AuditRecord (..))
 
@@ -27,16 +28,17 @@ initDb path = do
   conn <- open path
   execute_ conn
     "CREATE TABLE IF NOT EXISTS audit_log \
-    \( id              TEXT    PRIMARY KEY \
-    \, timestamp       TEXT    NOT NULL    \
-    \, prompt          TEXT    NOT NULL    \
-    \, model           TEXT                \
-    \, max_tokens      INTEGER             \
-    \, temperature     REAL                \
-    \, response        TEXT                \
-    \, latency_ms      INTEGER             \
-    \, filter_verdict  TEXT                \
-    \, filter_rule_id  TEXT                \
+    \( id               TEXT    PRIMARY KEY \
+    \, timestamp        TEXT    NOT NULL    \
+    \, prompt           TEXT    NOT NULL    \
+    \, model            TEXT                \
+    \, max_tokens       INTEGER             \
+    \, temperature      REAL                \
+    \, response         TEXT                \
+    \, latency_ms       INTEGER             \
+    \, filter_verdict   TEXT                \
+    \, filter_rule_id   TEXT                \
+    \, screening_result TEXT                \
     \)"
   execute_ conn
     "CREATE TABLE IF NOT EXISTS agent_runs \
@@ -52,6 +54,7 @@ initDb path = do
     \)"
   addColumn conn "audit_log" "filter_verdict TEXT"
   addColumn conn "audit_log" "filter_rule_id TEXT"
+  addColumn conn "audit_log" "screening_result TEXT"
   pure conn
 
 addColumn :: Connection -> Query -> Query -> IO ()
@@ -68,24 +71,26 @@ instance FromRow AuditRecord where
     AuditRecord
       <$> field <*> field <*> field <*> field
       <*> field <*> field <*> field <*> field
-      <*> field <*> field
+      <*> field <*> field <*> field
 
 insertAuditRecord :: Connection -> AuditRecord -> IO ()
 insertAuditRecord conn r =
   execute conn
     "INSERT INTO audit_log \
-    \(id, timestamp, prompt, model, max_tokens, temperature, response, latency_ms, filter_verdict, filter_rule_id) \
-    \VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-    ( recordId r, recordTimestamp r, recordPrompt r, recordModel r
-    , recordMaxTokens r, recordTemperature r, recordResponse r
-    , recordLatencyMs r, recordFilterVerdict r, recordFilterRuleId r
+    \(id, timestamp, prompt, model, max_tokens, temperature, response, latency_ms, \
+    \filter_verdict, filter_rule_id, screening_result) \
+    \VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    ( ( recordId r, recordTimestamp r, recordPrompt r, recordModel r
+      , recordMaxTokens r, recordTemperature r, recordResponse r
+      , recordLatencyMs r, recordFilterVerdict r, recordFilterRuleId r
+      ) :. Only (recordScreeningResult r)
     )
 
 queryAuditRecords :: Connection -> Int -> IO [AuditRecord]
 queryAuditRecords conn limit =
   query conn
     "SELECT id, timestamp, prompt, model, max_tokens, temperature, response, \
-    \latency_ms, filter_verdict, filter_rule_id \
+    \latency_ms, filter_verdict, filter_rule_id, screening_result \
     \FROM audit_log ORDER BY timestamp DESC LIMIT ?"
     (Only limit)
 

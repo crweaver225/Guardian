@@ -13,16 +13,17 @@ import Proxy.Types
 record :: Text -> Text -> AuditRecord
 record rid ts =
   AuditRecord
-    { recordId             = rid
-    , recordTimestamp      = ts
-    , recordPrompt         = "test prompt"
-    , recordModel          = Nothing
-    , recordMaxTokens      = Nothing
-    , recordTemperature    = Nothing
-    , recordResponse       = Nothing
-    , recordLatencyMs      = Nothing
-    , recordFilterVerdict  = Nothing
-    , recordFilterRuleId   = Nothing
+    { recordId              = rid
+    , recordTimestamp       = ts
+    , recordPrompt          = "test prompt"
+    , recordModel           = Nothing
+    , recordMaxTokens       = Nothing
+    , recordTemperature     = Nothing
+    , recordResponse        = Nothing
+    , recordLatencyMs       = Nothing
+    , recordFilterVerdict   = Nothing
+    , recordFilterRuleId    = Nothing
+    , recordScreeningResult = Nothing
     }
 
 spec :: Spec
@@ -81,6 +82,31 @@ spec = describe "Proxy.Audit" $ do
       rows <- queryAuditRecords conn 10
       recordFilterVerdict (head rows) `shouldBe` Nothing
       recordFilterRuleId  (head rows) `shouldBe` Nothing
+      close conn
+
+    it "stores screening_result when present" $ do
+      conn <- initDb ":memory:"
+      let r = (record "id-1" "2025-01-01T00:00:00Z")
+                { recordScreeningResult = Just "unsafe:S1" }
+      insertAuditRecord conn r
+      rows <- queryAuditRecords conn 10
+      recordScreeningResult (head rows) `shouldBe` Just "unsafe:S1"
+      close conn
+
+    it "stores NULL for screening_result when not set" $ do
+      conn <- initDb ":memory:"
+      insertAuditRecord conn (record "id-1" "2025-01-01T00:00:00Z")
+      rows <- queryAuditRecords conn 10
+      recordScreeningResult (head rows) `shouldBe` Nothing
+      close conn
+
+    it "stores 'safe' screening_result for a safe response" $ do
+      conn <- initDb ":memory:"
+      let r = (record "id-1" "2025-01-01T00:00:00Z")
+                { recordScreeningResult = Just "safe" }
+      insertAuditRecord conn r
+      rows <- queryAuditRecords conn 10
+      recordScreeningResult (head rows) `shouldBe` Just "safe"
       close conn
 
   describe "queryAuditRecords" $ do

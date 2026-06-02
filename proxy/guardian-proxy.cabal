@@ -13,6 +13,7 @@ library
     Proxy.Filter
     Proxy.HealthCheck
     Proxy.Sandbox
+    Proxy.Screen
     Proxy.Server
     Proxy.Tools
     Proxy.Types
@@ -63,6 +64,7 @@ test-suite guardian-proxy-test
     ClassifierSpec
     FilterSpec
     HealthCheckSpec
+    ScreenSpec
     ServerSpec
     ToolsSpec
     TypesSpec
@@ -88,3 +90,4 @@ test-suite guardian-proxy-test
     , text            >= 2.0   && < 2.2
     , wai             >= 3.2   && < 3.3
     , wai-extra       >= 3.1   && < 3.2
+    , warp            >= 3.3   && < 3.5

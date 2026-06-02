@@ -37,10 +37,13 @@ import           Proxy.Filter               (runFilters)
 import           Proxy.HealthCheck          (HealthCheckConfig (..), HealthStatus (..),
                                              startHealthCheck)
 import           Proxy.Sandbox              (mkSandbox)
+import           Proxy.Screen               (ScreenConfig (..), Screener,
+                                             applyScreeningPolicy)
 import           Proxy.Types                (AgentAuditRecord (..), AuditRecord (..),
                                              FilterResult (..), ModelRequest (..),
-                                             ModelResponse (..), StreamToken (..),
-                                             Verdict (..), verdictText)
+                                             ModelResponse (..), ScreeningResult (..),
+                                             StreamToken (..), Verdict (..),
+                                             screeningResultText, verdictText)
 
 type ProxyAPI
   =    "complete"                :> ReqBody '[JSON] ModelRequest :> Post '[JSON] ModelResponse
@@ -50,8 +53,8 @@ type ProxyAPI
   :<|> "audit"                   :> QueryParam "limit" Int :> Get '[JSON] [AuditRecord]
   :<|> "audit" :> "agent"        :> QueryParam "limit" Int :> Get '[JSON] [AgentAuditRecord]
 
-makeApp :: Config -> Connection -> Manager -> IO Application
-makeApp cfg conn mgr = do
+makeApp :: Config -> Connection -> Manager -> Maybe Screener -> IO Application
+makeApp cfg conn mgr mScreener = do
   -- Start health-check background thread for inference server
   inferStatus <- newTVarIO Healthy
   void $ startHealthCheck
@@ -70,19 +73,20 @@ makeApp cfg conn mgr = do
       mgr toolStatus
 
   pure $ serve (Proxy @ProxyAPI)
-    (proxyServer cfg conn mgr inferStatus toolStatus)
+    (proxyServer cfg conn mgr mScreener inferStatus toolStatus)
 
 proxyServer
   :: Config
   -> Connection
   -> Manager
+  -> Maybe Screener
   -> TVar HealthStatus
   -> TVar HealthStatus
   -> Server ProxyAPI
-proxyServer cfg conn mgr inferStatus toolStatus
-  =    handleComplete       cfg conn mgr inferStatus
-  :<|> handleCompleteStream cfg conn mgr inferStatus
-  :<|> handleAgent          cfg conn mgr inferStatus toolStatus
+proxyServer cfg conn mgr mScreener inferStatus toolStatus
+  =    handleComplete       cfg conn mgr mScreener inferStatus
+  :<|> handleCompleteStream cfg conn mgr            inferStatus
+  :<|> handleAgent          cfg conn mgr            inferStatus toolStatus
   :<|> handleHealth
   :<|> handleAudit conn
   :<|> handleAgentAudit conn
@@ -123,8 +127,15 @@ applyFilters :: Config -> ModelRequest -> FilterResult
 applyFilters cfg req =
   mergeResults (classifierResult cfg req) (runFilters (cfgFilterRules cfg) req)
 
-handleComplete :: Config -> Connection -> Manager -> TVar HealthStatus -> ModelRequest -> Handler ModelResponse
-handleComplete cfg conn mgr inferStatus req = do
+-- | Run the screener if provided; errors are swallowed (fail-safe = pass).
+runScreener :: Maybe Screener -> Text -> Text -> IO (Maybe ScreeningResult)
+runScreener Nothing      _      _        = pure Nothing
+runScreener (Just screen) promptText respText = screen promptText respText
+
+handleComplete
+  :: Config -> Connection -> Manager -> Maybe Screener
+  -> TVar HealthStatus -> ModelRequest -> Handler ModelResponse
+handleComplete cfg conn mgr mScreener inferStatus req = do
   status <- liftIO $ readTVarIO inferStatus
   case status of
     Degraded -> throwError err503 { errBody = "Inference server unavailable" }
@@ -134,7 +145,7 @@ handleComplete cfg conn mgr inferStatus req = do
       startTime <- liftIO getCurrentTime
       case frVerdict filterResult of
         Block -> do
-          liftIO $ writeAudit conn entryId startTime req Nothing (Just filterResult)
+          liftIO $ writeAudit conn entryId startTime req Nothing (Just filterResult) Nothing
           throwError err403
             { errBody = encode $ object
                 [ "rule_id"     .= frRuleId filterResult
@@ -145,13 +156,26 @@ handleComplete cfg conn mgr inferStatus req = do
           result <- liftIO $ forwardToModelServer mgr (cfgModelServer cfg) req
           case result of
             Left err -> do
-              liftIO $ writeAudit conn entryId startTime req Nothing (Just filterResult)
+              liftIO $ writeAudit conn entryId startTime req Nothing (Just filterResult) Nothing
               throwError err503 { errBody = LBS.pack err }
             Right resp -> do
-              liftIO $ writeAudit conn entryId startTime req (Just (responseText resp)) (Just filterResult)
-              pure resp
+              mScreen <- liftIO $ runScreener mScreener (prompt req) (responseText resp)
+              let screenVerdict = case (mScreen, cfgScreener cfg) of
+                    (Just sr, Just sc) -> applyScreeningPolicy (scMode sc) sr
+                    _                  -> Pass
+              liftIO $ writeAudit conn entryId startTime req (Just (responseText resp)) (Just filterResult) mScreen
+              case screenVerdict of
+                Block -> throwError err403
+                  { errBody = encode $ object
+                      [ "reason"   .= ("response_blocked_by_screener" :: Text)
+                      , "category" .= (ssrCategory =<< mScreen)
+                      ]
+                  }
+                _ -> pure resp
 
-handleCompleteStream :: Config -> Connection -> Manager -> TVar HealthStatus -> ModelRequest -> Handler (SourceT IO StreamToken)
+handleCompleteStream
+  :: Config -> Connection -> Manager
+  -> TVar HealthStatus -> ModelRequest -> Handler (SourceT IO StreamToken)
 handleCompleteStream cfg conn mgr inferStatus req = do
   status <- liftIO $ readTVarIO inferStatus
   case status of
@@ -162,7 +186,7 @@ handleCompleteStream cfg conn mgr inferStatus req = do
       startTime <- liftIO getCurrentTime
       case frVerdict filterResult of
         Block -> do
-          liftIO $ writeAudit conn entryId startTime req Nothing (Just filterResult)
+          liftIO $ writeAudit conn entryId startTime req Nothing (Just filterResult) Nothing
           throwError err403
             { errBody = encode $ object
                 [ "rule_id"     .= frRuleId filterResult
@@ -179,7 +203,7 @@ handleCompleteStream cfg conn mgr inferStatus req = do
           result <- liftIO $ try @SomeException (responseOpen httpReq mgr)
           case result of
             Left _ -> do
-              liftIO $ writeAudit conn entryId startTime req Nothing (Just filterResult)
+              liftIO $ writeAudit conn entryId startTime req Nothing (Just filterResult) Nothing
               throwError err503 { errBody = "Model server unreachable" }
             Right resp -> do
               chan   <- liftIO newChan
@@ -193,7 +217,8 @@ handleCompleteStream cfg conn mgr inferStatus req = do
                   writeChan chan Nothing
                   responseClose resp
                   fullText <- readIORef accRef
-                  writeAudit conn entryId startTime req (Just fullText) (Just filterResult)
+                  -- Streaming responses are not screened (headers already sent).
+                  writeAudit conn entryId startTime req (Just fullText) (Just filterResult) Nothing
               return (chanSource chan)
 
 handleAgent
@@ -253,24 +278,28 @@ chanSource chan = SourceT $ \k -> k (step chan)
         Nothing -> return Stop
         Just t  -> return $ Yield t (step c)
 
-writeAudit :: Connection -> UUID -> UTCTime -> ModelRequest -> Maybe Text -> Maybe FilterResult -> IO ()
-writeAudit conn entryId startTime req mResponse mFilter = do
+writeAudit
+  :: Connection -> UUID -> UTCTime -> ModelRequest
+  -> Maybe Text -> Maybe FilterResult -> Maybe ScreeningResult -> IO ()
+writeAudit conn entryId startTime req mResponse mFilter mScreen = do
   endTime <- getCurrentTime
-  let latencyMs = round (realToFrac (diffUTCTime endTime startTime) * 1000 :: Double)
-      ts        = T.pack $ formatTime defaultTimeLocale "%Y-%m-%dT%H:%M:%S%QZ" startTime
-      fVerdict  = verdictText . frVerdict <$> mFilter
-      fRuleId   = mFilter >>= frRuleId
+  let latencyMs  = round (realToFrac (diffUTCTime endTime startTime) * 1000 :: Double)
+      ts         = T.pack $ formatTime defaultTimeLocale "%Y-%m-%dT%H:%M:%S%QZ" startTime
+      fVerdict   = verdictText . frVerdict <$> mFilter
+      fRuleId    = mFilter >>= frRuleId
+      screenText = screeningResultText <$> mScreen
   insertAuditRecord conn AuditRecord
-    { recordId             = toText entryId
-    , recordTimestamp      = ts
-    , recordPrompt         = prompt req
-    , recordModel          = model req
-    , recordMaxTokens      = maxTokens req
-    , recordTemperature    = temperature req
-    , recordResponse       = mResponse
-    , recordLatencyMs      = Just latencyMs
-    , recordFilterVerdict  = fVerdict
-    , recordFilterRuleId   = fRuleId
+    { recordId              = toText entryId
+    , recordTimestamp       = ts
+    , recordPrompt          = prompt req
+    , recordModel           = model req
+    , recordMaxTokens       = maxTokens req
+    , recordTemperature     = temperature req
+    , recordResponse        = mResponse
+    , recordLatencyMs       = Just latencyMs
+    , recordFilterVerdict   = fVerdict
+    , recordFilterRuleId    = fRuleId
+    , recordScreeningResult = screenText
     }
 
 writeAgentAudit :: Connection -> UUID -> UTCTime -> AgentRequest -> AgentResponse -> IO ()

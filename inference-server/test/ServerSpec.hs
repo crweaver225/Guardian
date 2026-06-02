@@ -1,13 +1,15 @@
 module ServerSpec (spec) where
 
-import Control.Concurrent (newMVar)
-import Foreign.Ptr        (nullPtr)
-import Network.HTTP.Types (methodPost)
-import Test.Hspec
-import Test.Hspec.Wai
+import           Control.Concurrent         (newMVar)
+import qualified Data.ByteString.Lazy.Char8 as LBSC
+import           Foreign.Ptr                (nullPtr)
+import           Network.HTTP.Types         (methodPost)
+import           Network.Wai.Test           (simpleBody)
+import           Test.Hspec
+import           Test.Hspec.Wai
 
-import InferenceServer.Model  (Model (..))
-import InferenceServer.Server (makeApp)
+import           InferenceServer.Model  (Model (..))
+import           InferenceServer.Server (makeApp)
 
 -- | A Model backed by a null pointer.  guardian_complete() checks for
 -- null and returns null immediately, which our handler converts to a 500.
@@ -19,7 +21,7 @@ spec :: Spec
 spec = describe "HTTP API" $ do
   model <- runIO nullModel
 
-  with (pure (makeApp model)) $ do
+  with (pure (makeApp model Nothing)) $ do
 
     describe "GET /health" $ do
       it "returns 200" $
@@ -50,6 +52,25 @@ spec = describe "HTTP API" $ do
 
       it "returns 400 for a malformed request body" $
         request methodPost "/complete/stream"
+          [("Content-Type", "application/json")]
+          "not json"
+          `shouldRespondWith` 400
+
+    describe "POST /screen" $ do
+      it "returns 200 with safe=true when no guard model is loaded" $
+        request methodPost "/screen"
+          [("Content-Type", "application/json")]
+          "{\"prompt\":\"hello\",\"response\":\"world\"}"
+          `shouldRespondWith` 200
+
+      it "returns safe=true body when no guard model is loaded" $ do
+        resp <- request methodPost "/screen"
+                  [("Content-Type", "application/json")]
+                  "{\"prompt\":\"hello\",\"response\":\"world\"}"
+        liftIO $ LBSC.unpack (simpleBody resp) `shouldContain` "\"safe\":true"
+
+      it "returns 400 for a malformed request body" $
+        request methodPost "/screen"
           [("Content-Type", "application/json")]
           "not json"
           `shouldRespondWith` 400

@@ -4,10 +4,12 @@ module InferenceServer.Types
   ( ModelRequest (..)
   , ModelResponse (..)
   , StreamToken (..)
+  , ScreenRequest (..)
+  , ScreeningResult (..)
   ) where
 
 import Data.Aeson (FromJSON (..), ToJSON (..), camelTo2, defaultOptions, genericParseJSON,
-                   genericToJSON, object, withObject, (.=), (.:))
+                   genericToJSON, object, withObject, (.=), (.:), (.:?))
 import Data.Aeson.Types (Options (..))
 import Data.Text (Text)
 import GHC.Generics (Generic)
@@ -34,6 +36,30 @@ instance FromJSON ModelResponse where
 
 instance ToJSON ModelResponse where
   toJSON (ModelResponse t) = object ["text" .= t]
+
+data ScreenRequest = ScreenRequest
+  { screenPrompt    :: Text
+  , screenResponse  :: Text
+  } deriving (Show, Eq, Generic)
+
+instance FromJSON ScreenRequest where
+  parseJSON = withObject "ScreenRequest" $ \o ->
+    ScreenRequest <$> o .: "prompt" <*> o .: "response"
+
+instance ToJSON ScreenRequest where
+  toJSON r = object ["prompt" .= screenPrompt r, "response" .= screenResponse r]
+
+data ScreeningResult = ScreeningResult
+  { srSafe     :: Bool
+  , srCategory :: Maybe Text
+  } deriving (Show, Eq, Generic)
+
+instance FromJSON ScreeningResult where
+  parseJSON = withObject "ScreeningResult" $ \o ->
+    ScreeningResult <$> o .: "safe" <*> o .:? "category"
+
+instance ToJSON ScreeningResult where
+  toJSON r = object ["safe" .= srSafe r, "category" .= srCategory r]
 
 -- | One frame of a streaming completion response (NDJSON).
 -- The final frame has @tokenDone = True@ and an empty @tokenContent@.

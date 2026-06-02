@@ -1,10 +1,11 @@
 module Main where
 
+import           Control.Exception        (bracket)
 import           Network.Wai.Handler.Warp (run)
 
 import           InferenceServer.Config   (Config (..), loadConfig)
 import           InferenceServer.FFI      (c_guardian_llama_cleanup, c_guardian_llama_init)
-import           InferenceServer.Model    (withModel)
+import           InferenceServer.Model    (Model, freeModel, loadModel, withModel)
 import           InferenceServer.Server   (makeApp)
 
 main :: IO ()
@@ -17,11 +18,22 @@ main = do
   c_guardian_llama_init
 
   putStrLn $ "Guardian Inference Server listening on :" <> show (cfgPort cfg)
-  putStrLn $ "  → model : " <> cfgModelPath cfg
-  putStrLn $ "  → n_ctx : " <> show (cfgNCtx cfg)
+  putStrLn $ "  → model      : " <> cfgModelPath cfg
+  putStrLn $ "  → n_ctx      : " <> show (cfgNCtx cfg)
+  putStrLn $ "  → guard model: " <> maybe "disabled" id (cfgGuardPath cfg)
 
-  withModel (cfgModelPath cfg) (cfgNCtx cfg) $ \model -> do
-    putStrLn "Model loaded — ready"
-    run (cfgPort cfg) (makeApp model)
+  withModel (cfgModelPath cfg) (cfgNCtx cfg) $ \model ->
+    withOptionalGuard cfg $ \mGuard -> do
+      putStrLn "Model(s) loaded — ready"
+      run (cfgPort cfg) (makeApp model mGuard)
 
   c_guardian_llama_cleanup
+
+-- | Load the guard model if configured, otherwise pass Nothing.
+withOptionalGuard :: Config -> (Maybe Model -> IO b) -> IO b
+withOptionalGuard cfg k = case cfgGuardPath cfg of
+  Nothing   -> k Nothing
+  Just path -> bracket
+    (loadModel path (cfgGuardNCtx cfg))
+    freeModel
+    (k . Just)

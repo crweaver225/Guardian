@@ -8,12 +8,14 @@ module Proxy.Types
   , StreamToken (..)
   , Verdict (..)
   , FilterResult (..)
+  , ScreeningResult (..)
   , verdictText
+  , screeningResultText
   ) where
 
 import           Data.Aeson       (FromJSON (..), ToJSON (..), Value, camelTo2,
                                    defaultOptions, genericParseJSON, genericToJSON,
-                                   object, withObject, withText, (.:), (.=))
+                                   object, withObject, withText, (.:), (.:?), (.=))
 import           Data.Aeson.Types (Options (..))
 import           Data.Text        (Text)
 import qualified Data.Text        as T
@@ -76,18 +78,37 @@ instance ToJSON FilterResult where
     , "explanation" .= frExplanation fr
     ]
 
+data ScreeningResult = ScreeningResult
+  { ssrSafe     :: Bool
+  , ssrCategory :: Maybe Text
+  } deriving (Show, Eq, Generic)
+
+instance FromJSON ScreeningResult where
+  parseJSON = withObject "ScreeningResult" $ \o ->
+    ScreeningResult <$> o .: "safe" <*> o .:? "category"
+
+instance ToJSON ScreeningResult where
+  toJSON r = object ["safe" .= ssrSafe r, "category" .= ssrCategory r]
+
+-- | "safe" or "unsafe:S1"
+screeningResultText :: ScreeningResult -> Text
+screeningResultText sr
+  | ssrSafe sr = "safe"
+  | otherwise  = "unsafe" <> maybe "" (":" <>) (ssrCategory sr)
+
 -- | A row in the audit log, also returned by GET /audit.
 data AuditRecord = AuditRecord
-  { recordId             :: Text
-  , recordTimestamp      :: Text
-  , recordPrompt         :: Text
-  , recordModel          :: Maybe Text
-  , recordMaxTokens      :: Maybe Int
-  , recordTemperature    :: Maybe Double
-  , recordResponse       :: Maybe Text
-  , recordLatencyMs      :: Maybe Int
-  , recordFilterVerdict  :: Maybe Text
-  , recordFilterRuleId   :: Maybe Text
+  { recordId               :: Text
+  , recordTimestamp        :: Text
+  , recordPrompt           :: Text
+  , recordModel            :: Maybe Text
+  , recordMaxTokens        :: Maybe Int
+  , recordTemperature      :: Maybe Double
+  , recordResponse         :: Maybe Text
+  , recordLatencyMs        :: Maybe Int
+  , recordFilterVerdict    :: Maybe Text
+  , recordFilterRuleId     :: Maybe Text
+  , recordScreeningResult  :: Maybe Text
   } deriving (Show, Eq, Generic)
 
 instance ToJSON AuditRecord where
