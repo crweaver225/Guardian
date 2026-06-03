@@ -21,6 +21,13 @@ set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_SERVER   OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_COMMON   OFF CACHE BOOL "" FORCE)
 set(BUILD_SHARED_LIBS    ON  CACHE BOOL "" FORCE)
+
+# Pass -DGUARDIAN_CUDA=ON to cmake to compile llama.cpp with CUDA support.
+option(GUARDIAN_CUDA "Enable NVIDIA GPU acceleration via CUDA" OFF)
+if(GUARDIAN_CUDA)
+  set(GGML_CUDA ON CACHE BOOL "" FORCE)
+endif()
+
 FetchContent_MakeAvailable(llama_cpp)
 
 # ── guardian_llama shared library ─────────────────────────────────────────────

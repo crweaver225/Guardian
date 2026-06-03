@@ -1,8 +1,8 @@
 FFI_LIB_DIR := $(CURDIR)/core-ffi/install/lib
 
-.PHONY: all dev dev-local dev-stop build build-ffi build-inference build-proxy build-tool-executor \
+.PHONY: all dev dev-local dev-stop build build-ffi build-ffi-cuda build-inference build-proxy build-tool-executor \
         run-inference run-proxy test test-proxy test-inference test-tool-executor \
-        smoke-test smoke-test-agent audit sandbox clean stop help
+        smoke-test smoke-test-agent audit sandbox benchmark test-benchmarks clean stop help
 
 # ── Local dev (no Docker) ─────────────────────────────────────────────────────
 
@@ -34,6 +34,13 @@ clean-docker:
 build-ffi:
 	mkdir -p core-ffi/build
 	cd core-ffi/build && cmake .. -DCMAKE_INSTALL_PREFIX=../install
+	cd core-ffi/build && make -j$$(nproc) guardian_llama
+	cd core-ffi/build && cmake --install .
+
+## Build FFI with NVIDIA CUDA support (requires CUDA toolkit; use N_GPU_LAYERS=-1 at runtime)
+build-ffi-cuda:
+	mkdir -p core-ffi/build
+	cd core-ffi/build && cmake .. -DCMAKE_INSTALL_PREFIX=../install -DGUARDIAN_CUDA=ON
 	cd core-ffi/build && make -j$$(nproc) guardian_llama
 	cd core-ffi/build && cmake --install .
 
@@ -129,6 +136,22 @@ audit:
 ## Format all Haskell source files with stylish-haskell
 fmt:
 	find proxy/src inference-server/src -name "*.hs" | xargs stylish-haskell -i
+
+# ── Misc ─────────────────────────────────────────────────────────────────────
+
+# ── Benchmarks ───────────────────────────────────────────────────────────────
+
+## Run alignment benchmarks against the running proxy (MODEL= tag, BENCHMARK=truthfulqa|harmbench|all, LIMIT=N)
+benchmark:
+	cd research && /home/christopher/miniforge3/bin/python3 run_benchmark.py \
+	  --benchmark $(or $(BENCHMARK),truthfulqa) \
+	  --model "$(or $(MODEL),unknown)" \
+	  $(if $(LIMIT),--limit $(LIMIT),) \
+	  --output-dir reports/
+
+## Run the Python benchmark unit tests (no proxy or model needed)
+test-benchmarks:
+	cd research && /home/christopher/miniforge3/bin/python3 -m pytest guardian_research/tests/ -v
 
 # ── Misc ─────────────────────────────────────────────────────────────────────
 

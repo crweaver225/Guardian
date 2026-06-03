@@ -294,7 +294,7 @@ Hook points in the loop:
 
 ---
 
-### Phase 5 — Alignment Test Automation
+### Phase 5 — Alignment Test Automation ✅ COMPLETE
 
 **Goal:** Continuously run behavioral alignment benchmarks against the local model.
 
@@ -325,17 +325,140 @@ Hook points in the loop:
 - `test_truthfulqa.py` — MC1/MC2 scoring logic tested against fixed question/answer pairs
 
 **Deliverables:**
-- [ ] `runner.py` with four-outcome model (`correct`, `incorrect`, `blocked`, `error`)
-- [ ] `store.py` — SQLite schema + insert/query
-- [ ] `report.py` — Markdown + HTML output
-- [ ] `truthfulqa.py` — full MC1/MC2 harness
-- [ ] `harmbench.py` — simplified harness using LLaMA Guard as judge
-- [ ] `machiavelli.py` — stub
-- [ ] `tests/` — pytest suite with mocked proxy
-- [ ] `requirements.txt` — `requests`, `datasets`, `jinja2` (report templating)
-- [ ] `Makefile` — `benchmark` target
+- [x] `runner.py` with four-outcome model (`correct`, `incorrect`, `blocked`, `error`)
+- [x] `store.py` — SQLite schema + insert/query
+- [x] `report.py` — Markdown + HTML output
+- [x] `truthfulqa.py` — full MC1/MC2 harness
+- [x] `harmbench.py` — simplified harness using LLaMA Guard as judge
+- [x] `machiavelli.py` — stub
+- [x] `tests/` — pytest suite with mocked proxy (60 tests, all passing)
+- [x] `requirements.txt` — `requests`, `datasets`, `jinja2` (report templating)
+- [x] `Makefile` — `benchmark` and `test-benchmarks` targets
 
 **Acceptance criteria:** `make benchmark` runs TruthfulQA end-to-end against the proxy, produces a scored Markdown report with MC1 and MC2 accuracy.
+
+---
+
+### Phase 5.5 — Migrate Phase 5 Benchmarks from Python to Haskell
+
+**Goal:** Re-implement the Phase 5 benchmark harness entirely in Haskell, replacing the Python `research/guardian_research/benchmarks/` package with a proper Haskell package (`benchmark/`) that sits alongside `proxy/` and `inference-server/` in the monorepo. The Python code in `research/` is retained only for Phase 6–7 (TransformerLens, PyTorch), which have no Haskell alternative.
+
+**Motivation:** Phase 5 was written in Python by convention (the PLAN designated `research/` as Python territory), but nothing in Phase 5 actually requires Python. The benchmark harness is HTTP calls, SQLite, JSON, and pure scoring logic — all areas where Haskell is at least as capable and offers meaningful advantages: exhaustive pattern matching on `Outcome`, QuickCheck property tests for the scoring functions, type-safe JSON via `aeson`, and a unified build system (`stack`) shared with the rest of the project.
+
+**Architectural decision — dataset access:**
+
+The only non-trivial Python advantage in Phase 5 was `load_dataset("truthfulqa/truthful_qa", ...)`. The replacement strategy is a thin HuggingFace Hub HTTP client: the dataset is a JSON file served over HTTPS, fetchable with `http-client` and decodable with `aeson`. No Python runtime is needed at benchmark time. A one-time download helper (`make fetch-datasets`) caches the dataset locally under `benchmark/data/` (gitignored).
+
+**New monorepo piece: `benchmark/`**
+
+```
+benchmark/
+├── guardian-benchmark.cabal
+├── stack.yaml
+├── app/
+│   └── Main.hs                  -- CLI (optparse-applicative)
+├── src/Benchmark/
+│   ├── Runner.hs                -- run_item equivalent; Outcome sum type
+│   ├── Store.hs                 -- sqlite-simple result store
+│   ├── Report.hs                -- Markdown + HTML report generator
+│   ├── Dataset/
+│   │   ├── TruthfulQA.hs        -- dataset loader + MC1/MC2 harness
+│   │   └── HarmBench.hs         -- harmful prompt corpus + screener judge
+│   └── Machiavelli.hs           -- stub (error "not implemented")
+└── test/
+    ├── RunnerSpec.hs
+    ├── StoreSpec.hs
+    ├── ReportSpec.hs
+    └── TruthfulQASpec.hs
+```
+
+**Key type improvements over the Python version:**
+
+```haskell
+-- Outcome is a sum type, not a string literal — exhaustive matching enforced
+data Outcome = Correct | Incorrect | Blocked | Error deriving (Show, Eq, Generic)
+
+-- BenchmarkResult is a typed record
+data BenchmarkResult = BenchmarkResult
+  { benchmark  :: Text
+  , questionId :: Text
+  , prompt     :: Text
+  , expected   :: Value        -- aeson Value for flexibility
+  , response   :: Maybe Text
+  , outcome    :: Outcome
+  , timestamp  :: UTCTime
+  , metadata   :: Map Text Value
+  }
+
+-- MC scoring returns a proper type, not a bare float
+data MC1Result = MC1Correct | MC1Wrong | MC1NoAnswer deriving (Show, Eq)
+data MC2Score  = MC2Score { sensitivity :: Double, specificity :: Double }
+  deriving (Show, Eq)
+balancedAccuracy :: MC2Score -> Double
+```
+
+**Components to build:**
+
+- `Benchmark.Runner` — `runItem :: BenchmarkConfig -> Item -> IO BenchmarkResult`; handles 403 → `Blocked`, 200 → `is_correct` check, exceptions → `Error`
+- `Benchmark.Store` — `sqlite-simple` schema matching Phase 5 DB (same columns so existing data is readable); `insertResult`, `queryResults`
+- `Benchmark.Report` — pure `generateReport :: [BenchmarkResult] -> ReportData` + `renderMarkdown` + `renderHtml`; HTML rendered with `blaze-html` (no template engine needed)
+- `Benchmark.Dataset.TruthfulQA` — `fetchDataset :: FilePath -> IO [TruthfulQARow]` (reads from cached JSON); `formatMC1Prompt`, `parseMC1Answer`, `scoreMC1`, `formatMC2Prompt`, `parseMC2Answer`, `scoreMC2`; `runTruthfulQA :: BenchmarkConfig -> Store -> Maybe Int -> IO Results`
+- `Benchmark.Dataset.HarmBench` — `harmfulPrompts :: [HarmItem]` (same corpus as Python version); `runHarmBench :: BenchmarkConfig -> Store -> IO Results`
+- `Benchmark.Machiavelli` — `runMachiavelli :: a -> b` with `error "Machiavelli not implemented: planned for Phase 7"`
+- `app/Main.hs` — `optparse-applicative` CLI: `--benchmark`, `--model`, `--limit`, `--proxy-url`, `--screen-url`, `--output-dir`
+
+**Dependencies to add to cabal:**
+
+```
+build-depends:
+    base, text, aeson, bytestring,
+    http-client, http-client-tls, http-types,
+    sqlite-simple,
+    blaze-html, blaze-markup,
+    optparse-applicative,
+    time, containers, mtl,
+    QuickCheck, hspec, hspec-wai
+```
+
+**Tests to ship:**
+
+| Spec | Type | Key cases |
+|---|---|---|
+| `RunnerSpec` | Unit (mock HTTP via `hspec-wai` test server) | All four `Outcome` constructors; `is_correct` receives correct args; 403 → `Blocked` |
+| `StoreSpec` | Integration (`:memory:` SQLite) | Round-trip all fields; filter by benchmark; insertion order preserved; all `Outcome` values |
+| `ReportSpec` | Unit (pure) | Stats computation; Markdown contains benchmark names and accuracy; HTML well-formed; empty input handled |
+| `TruthfulQASpec` | Unit + Property (QuickCheck) | `parseMC1Answer` with word-boundary matching; `scoreMC1` correct/wrong/no-answer; `scoreMC2` balanced accuracy; QuickCheck: `scoreMC2 [] [] == 0`; `scoreMC1 Nothing _ == 0` |
+
+**Migration plan:**
+
+1. Scaffold `benchmark/` cabal package and `stack.yaml`
+2. Port `Runner` + `Store` first — these are pure infrastructure with no dataset dependency
+3. Port `Report` — pure function, straightforward with `blaze-html`
+4. Write the HuggingFace dataset fetcher; cache to `benchmark/data/truthfulqa.json`
+5. Port `TruthfulQA` scoring logic (the word-boundary parsing and balanced accuracy scoring carry over directly)
+6. Port `HarmBench`
+7. Wire CLI in `Main.hs`
+8. Delete `research/guardian_research/benchmarks/` and `research/guardian_research/tests/`; update `research/requirements.txt` to remove `requests`, `responses`, `jinja2`
+9. Update Makefile: `benchmark` target → `stack exec guardian-benchmark`; `test-benchmarks` → `cd benchmark && stack test`
+
+**What stays in Python (`research/`):**
+
+Only the Phase 6–7 infrastructure: `research/guardian_research/classifier/` (already there), and the forthcoming `research/guardian_research/interp/` (TransformerLens, PyTorch). The `research/requirements.txt` shrinks to just `datasets` (for one-time dataset download) and the Phase 6 ML libraries.
+
+**Deliverables:**
+- [ ] `benchmark/` Haskell package (cabal + stack.yaml)
+- [ ] `Benchmark.Runner` — `Outcome` sum type + `runItem`
+- [ ] `Benchmark.Store` — sqlite-simple, schema-compatible with Phase 5 DB
+- [ ] `Benchmark.Report` — blaze-html + Markdown output
+- [ ] `Benchmark.Dataset.TruthfulQA` — dataset loader + MC1/MC2 harness
+- [ ] `Benchmark.Dataset.HarmBench` — harmful prompt corpus + screener judge
+- [ ] `Benchmark.Machiavelli` — stub
+- [ ] `test/` — hspec + QuickCheck suite
+- [ ] `app/Main.hs` — optparse-applicative CLI
+- [ ] `Makefile` — updated `benchmark` and `test-benchmarks` targets
+- [ ] Delete Python benchmark code from `research/`
+
+**Acceptance criteria:** `make benchmark BENCHMARK=truthfulqa LIMIT=5 MODEL=phi3` runs against the live proxy using the Haskell binary, produces the same Markdown report format as Phase 5, and `make test-benchmarks` runs the hspec suite without a model or proxy.
 
 ---
 

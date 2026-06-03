@@ -20,7 +20,8 @@ loadConfig = do
   port      <- fromMaybe 8001 . (>>= readMaybe) <$> lookupEnv "INFERENCE_PORT"
   path      <- fromMaybe ""   <$> lookupEnv "MODEL_PATH"
   nCtx      <- fromMaybe 2048 . (>>= readMaybe) <$> lookupEnv "N_CTX"
-  guardPath <- lookupEnv "GUARD_MODEL_PATH"
+  guardPathRaw <- lookupEnv "GUARD_MODEL_PATH"
+  let guardPath = guardPathRaw >>= \p -> if null p then Nothing else Just p
   guardNCtx <- fromMaybe 2048 . (>>= readMaybe) <$> lookupEnv "GUARD_N_CTX"
   pure Config
     { cfgPort      = port
