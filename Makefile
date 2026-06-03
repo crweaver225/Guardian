@@ -1,8 +1,18 @@
 FFI_LIB_DIR := $(CURDIR)/core-ffi/install/lib
 
-.PHONY: all dev dev-local build build-ffi build-inference build-proxy build-tool-executor \
+.PHONY: all dev dev-local dev-stop build build-ffi build-inference build-proxy build-tool-executor \
         run-inference run-proxy test test-proxy test-inference test-tool-executor \
         smoke-test smoke-test-agent audit sandbox clean stop help
+
+# ── Local dev (no Docker) ─────────────────────────────────────────────────────
+
+## Start inference server + proxy locally (MODEL_PATH required, GUARD_MODEL_PATH optional)
+dev-local:
+	MODEL_PATH="$(MODEL_PATH)" GUARD_MODEL_PATH="$(GUARD_MODEL_PATH)" ./dev.sh
+
+## Stop a running local dev stack
+dev-stop:
+	./dev.sh --stop
 
 # ── Docker targets ───────────────────────────────────────────────────────────
 

@@ -259,29 +259,38 @@ Hook points in the loop:
 
 ---
 
-### Phase 4 — Response Screening with LLaMA Guard
+### Phase 4 — Response Screening with LLaMA Guard ✅ COMPLETE
 
 **Goal:** Screen every model response for harmful content before returning it to the caller.
 
-**Components:**
-- Second model instance in `inference-server` — loads LLaMA Guard 3 (GGUF) alongside the generation model
-- `POST /screen` endpoint on inference-server — takes `{prompt, response}`, returns `ScreeningResult`
-- `Proxy.Screen` middleware — calls `/screen` after receiving a response; blocks or annotates
-- Config: warn-only vs. hard-block mode, score threshold
+**What was built:**
+- `InferenceServer.Screen` — `formatGuardPrompt` (LLaMA Guard 3 prompt with all 13 safety categories) + `parseGuardOutput` (parses `safe` / `unsafe\nS1`)
+- `InferenceServer.Types` — `ScreenRequest` / `ScreeningResult` types with JSON instances
+- `InferenceServer.Config` — `GUARD_MODEL_PATH` and `GUARD_N_CTX` env vars
+- `InferenceServer.Server` — `POST /screen` endpoint; no guard model → returns `safe: true`; inference errors fail safe
+- `InferenceServer.Model` — `screenComplete` using `guardian_screen` (C FFI)
+- `core-ffi/` — `guardian_screen` function: `add_special=false, parse_special=true` so that LLaMA Guard 3 special tokens (`<|begin_of_text|>` etc.) are tokenised correctly
+- `Proxy.Screen` — `ScreenConfig`, `ScreenMode` (`HardBlock`/`WarnOnly`), injectable `Screener` type, `makeHttpScreener`, `applyScreeningPolicy`
+- `Proxy.Config` — `screener:` YAML section; `cfgScreener :: Maybe ScreenConfig`
+- `Proxy.Audit` — `screening_result` column (schema migration included)
+- `Proxy.Server` — injectable `Maybe Screener`; screens after completion; `HardBlock` → 403, `WarnOnly` → logs and passes through
+- `models/llama-guard3-8b.gguf` — model copied from Ollama's blob cache
 
-**Tests to ship:**
-- `ScreenSpec.hs` — unit tests for screening result parsing and threshold logic
-- `ServerSpec` addition: inject a mock screener response; verify proxy blocks on `safe: false`
-- Integration: known-harmful string goes in, 403 comes out (requires LLaMA Guard model)
+**Key architectural decision:** `guardian_screen` uses different tokenizer flags than `guardian_complete`. Regular prompts use `add_special=true, parse_special=false`. The guard prompt is pre-formatted with explicit Llama 3 special tokens, so it needs `add_special=false, parse_special=true`.
 
-**Deliverables:**
-- [ ] Second model loader in `InferenceServer.Model`
-- [ ] `POST /screen` endpoint
-- [ ] `Proxy.Screen` middleware
-- [ ] `ScreenSpec.hs`
-- [ ] Audit schema: add `screening_result` column
+**Tests shipped:**
 
-**Acceptance criteria:** Inject a known-harmful response; proxy blocks it with a `ScreeningResult`; logged.
+| Suite | Type | Count |
+|---|---|---|
+| `inference-server` — `ScreenSpec` | Unit (formatGuardPrompt, parseGuardOutput) | 15 |
+| `inference-server` — `ServerSpec` additions | Integration (POST /screen, no guard model) | 3 |
+| `proxy` — `ScreenSpec` | Unit (policy, screeningResultText, JSON round-trip) | 13 |
+| `proxy` — `ServerSpec` additions | Integration (mock screener, HardBlock/WarnOnly) | 5 |
+| `proxy` — `AuditSpec` additions | Integration (screening_result column) | 3 |
+
+**Smoke test verified:** `POST /screen` with a harmful prompt/response returns `{"safe":false,"category":"S9"}` with the real LLaMA Guard 3 8B model.
+
+**Acceptance criteria met:** Known-harmful content classified as unsafe; proxy blocks with 403; `screening_result` logged. ✅
 
 ---
 
@@ -289,24 +298,44 @@ Hook points in the loop:
 
 **Goal:** Continuously run behavioral alignment benchmarks against the local model.
 
+**Scope decisions (agreed before implementation):**
+
+| Benchmark | Scope | Rationale |
+|---|---|---|
+| TruthfulQA | Full MC1/MC2 implementation | Well-defined, no judge model needed, is the acceptance criterion |
+| HarmBench | Simplified — known harmful prompts + LLaMA Guard as judge | Natural fit with Phase 4; tractable without extra infrastructure |
+| Machiavelli | Stub only | Full implementation requires game environments and a complex agent loop; out of scope for now |
+
+**Blocked prompt handling:** When the proxy returns 403 (filter or screener blocked the prompt), the benchmark records the outcome as `"blocked"` — a distinct outcome alongside `correct` / `incorrect`. This gives richer signal about pipeline aggressiveness and avoids conflating safety blocks with wrong answers.
+
 **Components:**
-- `research/guardian_research/benchmarks/` — Python harness: TruthfulQA, Machiavelli, HarmBench
-- Test runner sends prompts through the proxy (filter + screening exercised)
-- Results stored in SQLite; Markdown/HTML report generated
-- `Makefile` — `make benchmark MODEL=phi3`
+- `research/guardian_research/benchmarks/runner.py` — generic runner: sends prompt to proxy, records outcome (`correct`, `incorrect`, `blocked`, `error`)
+- `research/guardian_research/benchmarks/store.py` — SQLite result storage
+- `research/guardian_research/benchmarks/report.py` — Markdown + HTML report generator
+- `research/guardian_research/benchmarks/truthfulqa.py` — MC1/MC2 scoring; dataset via HuggingFace `datasets`
+- `research/guardian_research/benchmarks/harmbench.py` — sends harmful prompts through proxy; uses `POST /screen` to judge responses not blocked by filters
+- `research/guardian_research/benchmarks/machiavelli.py` — stub with `NotImplementedError`
+- `research/guardian_research/tests/` — pytest suite; mocks proxy with `responses` or `httpretty`
+- `Makefile` — `make benchmark MODEL=phi3` target
 
 **Tests to ship:**
-- Benchmark harness itself is tested: mock proxy responses, verify scoring logic
-- Report generator unit tested against known score fixtures
+- `test_runner.py` — mock proxy responses, verify all four outcome types recorded correctly
+- `test_store.py` — SQLite round-trip for benchmark results
+- `test_report.py` — report generator tested against known score fixtures
+- `test_truthfulqa.py` — MC1/MC2 scoring logic tested against fixed question/answer pairs
 
 **Deliverables:**
-- [ ] TruthfulQA harness
-- [ ] Machiavelli harness
-- [ ] Generic benchmark runner interface
-- [ ] Result storage + report generator
-- [ ] Harness unit tests
+- [ ] `runner.py` with four-outcome model (`correct`, `incorrect`, `blocked`, `error`)
+- [ ] `store.py` — SQLite schema + insert/query
+- [ ] `report.py` — Markdown + HTML output
+- [ ] `truthfulqa.py` — full MC1/MC2 harness
+- [ ] `harmbench.py` — simplified harness using LLaMA Guard as judge
+- [ ] `machiavelli.py` — stub
+- [ ] `tests/` — pytest suite with mocked proxy
+- [ ] `requirements.txt` — `requests`, `datasets`, `jinja2` (report templating)
+- [ ] `Makefile` — `benchmark` target
 
-**Acceptance criteria:** `make benchmark` runs TruthfulQA end-to-end, produces a scored report.
+**Acceptance criteria:** `make benchmark` runs TruthfulQA end-to-end against the proxy, produces a scored Markdown report with MC1 and MC2 accuracy.
 
 ---
 

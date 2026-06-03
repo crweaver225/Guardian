@@ -49,6 +49,6 @@ makeHttpScreener mgr cfg promptText responseText = do
 -- | Map a ScreeningResult to a Verdict using the configured mode.
 -- Safe results always pass. Unsafe results are blocked or warned per mode.
 applyScreeningPolicy :: ScreenMode -> ScreeningResult -> Verdict
-applyScreeningPolicy _         ScreeningResult { ssrSafe = True } = Pass
+applyScreeningPolicy _         ScreeningResult { ssrSafe = True }  = Pass
 applyScreeningPolicy HardBlock _                                   = Block
 applyScreeningPolicy WarnOnly  _                                   = Warn

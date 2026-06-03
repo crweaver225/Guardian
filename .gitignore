@@ -1,6 +1,9 @@
 models/
 core-ffi/build/
 core-ffi/install/
+logs/
+.guardian_pids
+.env
 proxy/.stack-work/
 inference-server/.stack-work/
 tool-executor/.stack-work/
