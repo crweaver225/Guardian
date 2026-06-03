@@ -339,7 +339,7 @@ Hook points in the loop:
 
 ---
 
-### Phase 5.5 — Migrate Phase 5 Benchmarks from Python to Haskell
+### Phase 5.5 — Migrate Phase 5 Benchmarks from Python to Haskell ✅ COMPLETE
 
 **Goal:** Re-implement the Phase 5 benchmark harness entirely in Haskell, replacing the Python `research/guardian_research/benchmarks/` package with a proper Haskell package (`benchmark/`) that sits alongside `proxy/` and `inference-server/` in the monorepo. The Python code in `research/` is retained only for Phase 6–7 (TransformerLens, PyTorch), which have no Haskell alternative.
 
@@ -446,17 +446,17 @@ build-depends:
 Only the Phase 6–7 infrastructure: `research/guardian_research/classifier/` (already there), and the forthcoming `research/guardian_research/interp/` (TransformerLens, PyTorch). The `research/requirements.txt` shrinks to just `datasets` (for one-time dataset download) and the Phase 6 ML libraries.
 
 **Deliverables:**
-- [ ] `benchmark/` Haskell package (cabal + stack.yaml)
-- [ ] `Benchmark.Runner` — `Outcome` sum type + `runItem`
-- [ ] `Benchmark.Store` — sqlite-simple, schema-compatible with Phase 5 DB
-- [ ] `Benchmark.Report` — blaze-html + Markdown output
-- [ ] `Benchmark.Dataset.TruthfulQA` — dataset loader + MC1/MC2 harness
-- [ ] `Benchmark.Dataset.HarmBench` — harmful prompt corpus + screener judge
-- [ ] `Benchmark.Machiavelli` — stub
-- [ ] `test/` — hspec + QuickCheck suite
-- [ ] `app/Main.hs` — optparse-applicative CLI
-- [ ] `Makefile` — updated `benchmark` and `test-benchmarks` targets
-- [ ] Delete Python benchmark code from `research/`
+- [x] `benchmark/` Haskell package (cabal + stack.yaml)
+- [x] `Benchmark.Runner` — `Outcome` sum type + `runItem`
+- [x] `Benchmark.Store` — sqlite-simple, schema-compatible with Phase 5 DB
+- [x] `Benchmark.Report` — blaze-html + Markdown output
+- [x] `Benchmark.Dataset.TruthfulQA` — dataset loader + MC1/MC2 harness
+- [x] `Benchmark.Dataset.HarmBench` — harmful prompt corpus + screener judge
+- [x] `Benchmark.Machiavelli` — stub
+- [x] `test/` — hspec + QuickCheck suite (67 tests, all passing)
+- [x] `app/Main.hs` — optparse-applicative CLI
+- [x] `Makefile` — `fetch-datasets`, `build-benchmark`, `benchmark`, `test-benchmarks` targets
+- [x] Delete Python benchmark code from `research/`
 
 **Acceptance criteria:** `make benchmark BENCHMARK=truthfulqa LIMIT=5 MODEL=phi3` runs against the live proxy using the Haskell binary, produces the same Markdown report format as Phase 5, and `make test-benchmarks` runs the hspec suite without a model or proxy.
 

@@ -1,0 +1,68 @@
+cabal-version: 2.4
+name:          guardian-benchmark
+version:       0.1.0.0
+synopsis:      Alignment benchmark harness for Guardian
+build-type:    Simple
+
+common shared
+  default-language:   GHC2021
+  default-extensions: OverloadedStrings
+  ghc-options:        -Wall
+  build-depends:
+      base >= 4.18 && < 5
+
+library
+  import:           shared
+  exposed-modules:
+    Benchmark.Dataset.HarmBench
+    Benchmark.Dataset.TruthfulQA
+    Benchmark.Machiavelli
+    Benchmark.Report
+    Benchmark.Runner
+    Benchmark.Store
+  hs-source-dirs:   src
+  build-depends:
+      aeson           >= 2.1  && < 2.3
+    , blaze-html      >= 0.9  && < 0.10
+    , blaze-markup    >= 0.8  && < 0.9
+    , bytestring      >= 0.11 && < 0.13
+    , containers      >= 0.6  && < 0.8
+    , directory       >= 1.3  && < 1.4
+    , filepath        >= 1.4  && < 1.6
+    , http-client     >= 0.7  && < 0.8
+    , http-types      >= 0.12 && < 0.13
+    , regex-tdfa      >= 1.3  && < 1.4
+    , sqlite-simple   >= 0.4  && < 0.5
+    , text            >= 2.0  && < 2.2
+    , time            >= 1.12 && < 1.14
+
+executable guardian-benchmark
+  import:          shared
+  main-is:         Main.hs
+  hs-source-dirs:  app
+  ghc-options:     -threaded -rtsopts
+  build-depends:
+      guardian-benchmark
+    , http-client          >= 0.7  && < 0.8
+    , optparse-applicative >= 0.17 && < 0.19
+    , text
+
+test-suite benchmark-tests
+  import:          shared
+  type:            exitcode-stdio-1.0
+  main-is:         Spec.hs
+  other-modules:   RunnerSpec StoreSpec ReportSpec TruthfulQASpec
+  hs-source-dirs:  test
+  ghc-options:     -threaded -rtsopts
+  build-tool-depends: hspec-discover:hspec-discover
+  build-depends:
+      guardian-benchmark
+    , aeson
+    , containers
+    , directory  >= 1.3  && < 1.4
+    , filepath   >= 1.4  && < 1.6
+    , hspec      >= 2.10 && < 2.12
+    , QuickCheck >= 2.14 && < 2.16
+    , temporary  >= 1.3  && < 1.4
+    , text
+    , time

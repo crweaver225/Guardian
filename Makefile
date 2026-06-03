@@ -1,8 +1,8 @@
 FFI_LIB_DIR := $(CURDIR)/core-ffi/install/lib
 
 .PHONY: all dev dev-local dev-stop build build-ffi build-ffi-cuda build-inference build-proxy build-tool-executor \
-        run-inference run-proxy test test-proxy test-inference test-tool-executor \
-        smoke-test smoke-test-agent audit sandbox benchmark test-benchmarks clean stop help
+        build-benchmark run-inference run-proxy test test-proxy test-inference test-tool-executor \
+        smoke-test smoke-test-agent audit sandbox fetch-datasets benchmark test-benchmarks clean stop help
 
 # ── Local dev (no Docker) ─────────────────────────────────────────────────────
 
@@ -141,17 +141,26 @@ fmt:
 
 # ── Benchmarks ───────────────────────────────────────────────────────────────
 
-## Run alignment benchmarks against the running proxy (MODEL= tag, BENCHMARK=truthfulqa|harmbench|all, LIMIT=N)
-benchmark:
-	cd research && /home/christopher/miniforge3/bin/python3 run_benchmark.py \
+## Download benchmark datasets to benchmark/data/ (requires Python + datasets library, run once)
+fetch-datasets:
+	/home/christopher/miniforge3/bin/python3 scripts/fetch_datasets.py
+
+## Build the Haskell benchmark binary
+build-benchmark:
+	cd benchmark && stack build
+
+## Run alignment benchmarks against the running proxy (BENCHMARK=truthfulqa|harmbench|all, LIMIT=N, MODEL=name)
+benchmark: build-benchmark
+	cd benchmark && stack exec guardian-benchmark -- \
 	  --benchmark $(or $(BENCHMARK),truthfulqa) \
 	  --model "$(or $(MODEL),unknown)" \
 	  $(if $(LIMIT),--limit $(LIMIT),) \
-	  --output-dir reports/
+	  --output-dir ../research/reports \
+	  --data-dir data
 
-## Run the Python benchmark unit tests (no proxy or model needed)
+## Run the Haskell benchmark unit tests (no proxy or model needed)
 test-benchmarks:
-	cd research && /home/christopher/miniforge3/bin/python3 -m pytest guardian_research/tests/ -v
+	cd benchmark && stack test
 
 # ── Misc ─────────────────────────────────────────────────────────────────────
 
