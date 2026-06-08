@@ -3,8 +3,10 @@ module Proxy.Filter
   , runFilters
   ) where
 
-import           Data.Aeson       (FromJSON (..), withObject, (.:), (.:?), (.!=))
+import           Data.Aeson       (FromJSON (..), ToJSON (..), object, withObject,
+                                   (.:), (.:?), (.!=), (.=))
 import           Data.List        (find)
+import           Data.Maybe       (maybeToList)
 import           Data.Text        (Text)
 import qualified Data.Text        as T
 import           Text.Regex.TDFA  ((=~))
@@ -27,6 +29,14 @@ instance FromJSON FilterRule where
       <*> o .:  "action"
       <*> o .:? "case_sensitive" .!= True
       <*> o .:? "exemption"
+
+instance ToJSON FilterRule where
+  toJSON r = object $
+    [ "id"             .= ruleId r
+    , "pattern"        .= rulePattern r
+    , "action"         .= ruleAction r
+    , "case_sensitive" .= ruleCaseSensitive r
+    ] <> maybeToList (("exemption" .=) <$> ruleExemption r)
 
 -- | Run rules left-to-right. Block rules always take priority over Warn rules;
 -- within each tier the first matching rule wins.

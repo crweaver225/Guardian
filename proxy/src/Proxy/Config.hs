@@ -2,9 +2,14 @@ module Proxy.Config
   ( Config (..)
   , ClassifierConfig (..)
   , loadConfig
+  , readFilterRules
+  , writeRules
   ) where
 
-import           Data.Aeson          (FromJSON (..), withObject, (.:), (.:?), (.!=))
+import           Data.Aeson          (FromJSON (..), ToJSON (..), Value (..), object,
+                                      withObject, (.:), (.:?), (.!=), (.=))
+import qualified Data.Aeson.Key      as Key
+import qualified Data.Aeson.KeyMap   as KM
 import           Data.Maybe          (fromMaybe)
 import           Data.Text           (Text)
 import qualified Data.Yaml           as Yaml
@@ -31,9 +36,10 @@ data Config = Config
   { cfgPort              :: Int
   , cfgModelServer       :: String
   , cfgDbPath            :: FilePath
+  , cfgConfigPath        :: FilePath         -- path to config.yaml (for admin writes)
   , cfgFilterRules       :: [FilterRule]
   , cfgClassifier        :: Maybe ClassifierConfig
-  , cfgToolExecutorUrl   :: Maybe String  -- Nothing = agent mode disabled
+  , cfgToolExecutorUrl   :: Maybe String     -- Nothing = agent mode disabled
   , cfgMaxAgentIter      :: Int
   , cfgHealthIntervalMs  :: Int
   , cfgScreener          :: Maybe ScreenConfig  -- Nothing = screening disabled
@@ -115,6 +121,7 @@ loadConfig = do
     { cfgPort             = port
     , cfgModelServer      = modelSrv
     , cfgDbPath           = dbPath
+    , cfgConfigPath       = rulesPath
     , cfgFilterRules      = filterConfigRules fc
     , cfgClassifier       = mClf
     , cfgToolExecutorUrl  = ay >>= ayToolExecutorUrl
@@ -122,6 +129,24 @@ loadConfig = do
     , cfgHealthIntervalMs = maybe 5000 ayHealthIntervalMs ay
     , cfgScreener         = msc
     }
+
+-- | Read only the filter_rules from a config file.
+readFilterRules :: FilePath -> IO [FilterRule]
+readFilterRules path = filterConfigRules <$> loadFilterConfig path
+
+-- | Write a new filter_rules list into an existing config file, preserving all
+-- other top-level keys.  Creates the file with only filter_rules if it doesn't exist.
+writeRules :: FilePath -> [FilterRule] -> IO ()
+writeRules path rules = do
+  exists <- doesFileExist path
+  mExisting <- if exists
+    then either (const Nothing) Just <$> Yaml.decodeFileEither @Value path
+    else pure Nothing
+  let rulesVal = toJSON rules
+      updated  = case mExisting of
+        Just (Object obj) -> Object (KM.insert (Key.fromText "filter_rules") rulesVal obj)
+        _                 -> object ["filter_rules" .= rulesVal]
+  Yaml.encodeFile path updated
 
 loadFilterConfig :: FilePath -> IO FilterConfig
 loadFilterConfig path = do

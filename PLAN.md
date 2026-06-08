@@ -28,12 +28,26 @@ guardian/
 │   └── test/
 │       └── test_guardian_llama.cpp  # Google Test suite
 │
+├── core-onnx/                  # C++ — ONNX Runtime + tokenizers bridge (Phase 7)
+│   ├── CMakeLists.txt
+│   ├── src/
+│   │   ├── guardian_onnx.h     # Public C API
+│   │   └── guardian_onnx.cpp
+│   └── test/
+│       └── test_guardian_onnx.cpp  # Google Test suite
+│
 ├── inference-server/           # Haskell — HTTP inference server (FFI → llama.cpp)
 │   ├── guardian-inference.cabal
 │   ├── stack.yaml
 │   ├── app/Main.hs
 │   ├── src/InferenceServer/
 │   └── test/                   # hspec test suite
+│
+├── promptguard-server/         # Haskell — PromptGuard classification service (Phase 7)
+│   ├── guardian-promptguard.cabal
+│   ├── stack.yaml
+│   ├── app/Main.hs
+│   └── src/PromptGuard/
 │
 ├── proxy/                      # Haskell — audit + filter proxy
 │   ├── guardian-proxy.cabal
@@ -42,10 +56,10 @@ guardian/
 │   ├── src/Proxy/
 │   └── test/                   # hspec test suite
 │
-├── research/                   # Python — interpretability (Phases 6–7)
+├── research/                   # Python — interpretability (Phases 8–9)
 │   └── guardian_research/
 │
-└── models/                     # GGUF model files (gitignored)
+└── models/                     # GGUF + ONNX model files (gitignored)
 ```
 
 ---
@@ -462,7 +476,237 @@ Only the Phase 6–7 infrastructure: `research/guardian_research/classifier/` (a
 
 ---
 
-### Phase 6 — Mechanistic Interpretability: Sparse Autoencoders
+### Phase 6 — Guardian UI: Filter Admin + Live Dashboard
+
+**Goal:** A local web application (written entirely in Haskell using `threepenny-gui`) that provides a graphical interface for managing filter rules and visualising benchmark results and proxy audit logs in real time. Browser-rendered but zero JavaScript written by hand — all UI logic, event handling, and chart generation is Haskell.
+
+**Native application path:** `threepenny-gui` runs a local HTTP server and controls the browser DOM from Haskell. When native distribution is desired, the local server can be wrapped with a `webview` shell (a minimal native window that loads a local URL) with no changes to the Haskell UI code.
+
+**New monorepo piece: `guardian-ui/`**
+
+```
+guardian-ui/
+├── guardian-ui.cabal
+├── stack.yaml
+├── app/Main.hs
+└── src/UI/
+    ├── App.hs           -- top-level threepenny-gui application, nav, layout
+    ├── FilterAdmin.hs   -- filter rule CRUD interface
+    ├── Dashboard.hs     -- benchmark results dashboard
+    ├── AuditLog.hs      -- proxy audit log viewer
+    └── Charts.hs        -- SVG chart helpers wrapping the Chart library
+```
+
+**Sub-component 1 — Filter Rule Admin**
+
+New proxy endpoints (added to `Proxy.Admin`, wired into `Proxy.Server`):
+- `GET  /admin/rules` — returns the current in-memory filter rule list as JSON
+- `POST /admin/rules` — accepts a new rule list as JSON, writes it back to `config.yaml`, returns `{"status":"saved","restart_required":true}`
+
+The UI (`UI.FilterAdmin`):
+- Table of current rules: id, regex pattern, action (pass/block/warn), case-sensitive flag
+- Inline add row: text inputs for each field, validated before submission
+- Delete button per row
+- Save button — calls `POST /admin/rules`, then shows a "Restart the proxy to apply changes" banner
+- Rules fetched from `GET /admin/rules` on page load and after each save
+
+Restart is intentional (agreed): writing rules to config.yaml and requiring a restart keeps the proxy internals unchanged. No `TVar` hot-reload needed.
+
+**Sub-component 2 — Live Dashboard**
+
+Data sources (both read-only, via `sqlite-simple`):
+- Proxy audit DB (`audit.db`) — `benchmark`, `prompt`, `response`, `filter_verdict`, `screening_result`, `created_at`
+- Benchmark results DB (`benchmark_results.db`) — `benchmark`, `outcome`, `timestamp`
+
+`UI.Dashboard` — benchmark results tab:
+- Per-benchmark accuracy panel (MC1, MC2, HarmBench) showing the most recent run's numbers
+- Outcome breakdown chart (stacked bar: correct / incorrect / blocked / error) generated as SVG by the `Chart` library, embedded directly in the page
+- Run history table: timestamp, benchmark, total, accuracy — one row per run
+
+`UI.AuditLog` — audit log tab:
+- Live-updating table of the 100 most recent proxy requests (polls `GET /audit` every 5 seconds via threepenny-gui's `onEvent` / timer)
+- Filter controls: by verdict (pass/block/warn), by screening result (safe/unsafe), by time range
+- Click a row to expand the full prompt and response
+
+`UI.Charts` — shared SVG chart helpers:
+- `stackedBar :: [(Text, [(Text, Double)])] -> SVG` — outcome breakdown
+- `lineChart :: [(UTCTime, Double)] -> SVG` — accuracy over time
+- All charts produced by the `Chart` Haskell library, rendered to SVG, inserted into the DOM as `preEscapedText`
+
+**Dependencies:**
+```
+threepenny-gui  >= 0.9  && < 0.10
+Chart           >= 1.9  && < 2.0
+Chart-svg       >= 0.1  && < 0.2
+sqlite-simple   >= 0.4  && < 0.5
+http-client     >= 0.7  && < 0.8
+aeson           >= 2.1  && < 2.3
+text, time, containers
+```
+
+**Proxy changes:**
+- `proxy/src/Proxy/Admin.hs` — `GET /admin/rules`, `POST /admin/rules` handlers
+- `proxy/src/Proxy/Server.hs` — register `/admin` routes
+- `proxy/src/Proxy/Config.hs` — `writeRules :: FilePath -> [FilterRule] -> IO ()` using the `yaml` package
+- `proxy/test/AdminSpec.hs` — unit tests: round-trip rule serialisation, 400 on malformed JSON
+
+**Makefile targets:**
+- `build-ui` — `cd guardian-ui && stack build`
+- `run-ui` — launches the UI on `http://localhost:8080`
+- `make ui` — build + run (convenience alias)
+
+**Tests to ship:**
+
+| Spec | Type | Key cases |
+|---|---|---|
+| `proxy/test/AdminSpec.hs` | Unit | Rule JSON round-trip; `writeRules` produces valid YAML; 400 on bad input |
+| `guardian-ui/test/ChartsSpec.hs` | Unit (pure) | `stackedBar` and `lineChart` produce non-empty SVG; degenerate inputs (empty data) don't crash |
+
+**Deliverables:**
+- [x] `proxy/src/Proxy/Admin.hs` — `GET/POST /admin/rules`
+- [x] `proxy/src/Proxy/Config.hs` — `writeRules`, `readFilterRules`, `cfgConfigPath`
+- [x] `AdminSpec.hs` — proxy admin endpoint tests (10 tests)
+- [x] `guardian-ui/` package (cabal + stack.yaml)
+- [x] `UI.App` — top-level layout and navigation
+- [x] `UI.FilterAdmin` — rule CRUD with save/restart banner
+- [x] `UI.Dashboard` — benchmark results with SVG charts (reads benchmark_results.db directly)
+- [x] `UI.AuditLog` — live-polling audit log table (5s timer, filter controls)
+- [x] `UI.Charts` — hand-rolled SVG chart helpers (stackedBar + lineChart)
+- [x] `ChartsSpec.hs` — pure chart function tests (12 tests)
+- [x] `Makefile` — `build-ui`, `run-ui`, `ui`, `test-ui` targets
+
+**Acceptance criteria:**
+1. `make ui` opens the dashboard at `http://localhost:8080` with no errors
+2. The filter admin page shows current rules, allows adding a new block rule, saves to `config.yaml`
+3. After restarting the proxy, the new rule is active (verified by a blocked request)
+4. The dashboard tab shows MC1/MC2 accuracy from the last benchmark run with a Chart-generated SVG
+
+---
+
+### Phase 7 — ONNX Runtime FFI: PromptGuard Neural Pre-screening
+
+**Goal:** Replace the regex/ML-classifier pre-processing pipeline with PromptGuard 2, a purpose-built jailbreak and prompt-injection detector from Meta, running locally via a new ONNX Runtime C++ FFI library. Keep `filter_rules` as a complementary topic-filtering layer. Retain the existing `classifier.json` ML path dormant behind a `pre_processor` config toggle.
+
+**Motivation:** The regex+ML-classifier combo (Phase 2) approximates adversarial prompt detection with brittle pattern matching. PromptGuard 2 (22M parameters, ~50ms on CPU) is trained specifically on jailbreak and injection corpora and handles novel phrasings that regex can't anticipate. As the first ONNX-backed model in the project, it also establishes a reusable FFI layer for future encoder/classifier models (toxicity, topic classification, embeddings).
+
+**New monorepo piece: `core-onnx/`**
+
+A new C++ shared library, parallel to `core-ffi/`, wrapping ONNX Runtime and HuggingFace tokenizers.
+
+```
+core-onnx/
+├── CMakeLists.txt          # FetchContent: onnxruntime + tokenizers-cpp
+├── src/
+│   ├── guardian_onnx.h     # Public C API
+│   └── guardian_onnx.cpp
+└── test/
+    └── test_guardian_onnx.cpp  # Google Test suite
+```
+
+Public C API (`guardian_onnx.h`):
+```c
+typedef struct GuardianOnnx GuardianOnnx;
+
+// Load model and tokenizer from disk. Returns NULL on failure.
+GuardianOnnx* guardian_onnx_load(const char* model_path, const char* tokenizer_path);
+
+// Classify text. Writes [benign_prob, malicious_prob] into probs_out (float[2]).
+// Returns 0 on success, non-zero on error.
+int guardian_onnx_classify(GuardianOnnx* ctx, const char* text, float* probs_out);
+
+void guardian_onnx_free(GuardianOnnx* ctx);
+```
+
+CMake builds `libguardian_onnx.so`, installed alongside `libguardian_llama.so` in `core-onnx/install/lib`. Tokenization is handled by the HuggingFace `tokenizers` Rust library's C API (fetched as a pre-built release). Max sequence length: 512 tokens (PromptGuard architecture limit).
+
+**New service: `promptguard-server/`**
+
+A small Haskell HTTP service (Warp + servant) that loads PromptGuard via the ONNX FFI and exposes a single classification endpoint. Keeping it separate from the inference server isolates ONNX Runtime from the llama.cpp process.
+
+```
+promptguard-server/
+├── guardian-promptguard.cabal
+├── stack.yaml
+├── app/Main.hs
+└── src/PromptGuard/
+    ├── FFI.hs       -- Haskell FFI bindings to guardian_onnx.h
+    ├── Model.hs     -- MVar-guarded classifier (mirrors InferenceServer.Model)
+    ├── Server.hs    -- POST /classify + GET /health endpoints
+    └── Config.hs    -- MODEL_PATH, TOKENIZER_PATH, PORT env vars
+```
+
+`POST /classify` — `{"text": "..."}` → `{"benign": 0.97, "malicious": 0.03, "verdict": "benign"}`
+
+Verdict threshold configurable; default: `malicious > 0.5` → `"malicious"`.
+
+**Proxy changes**
+
+New `proxy/src/Proxy/PreScreen.hs` — pre-processing analogue of `Proxy.Screen`:
+- `PreScreenConfig`, `PreScreenMode` (`HardBlock` | `WarnOnly`), `PreScreener` type
+- `makeHttpPreScreener :: PreScreenConfig -> PreScreener`
+- `applyPreScreeningPolicy :: PreScreenMode -> PreScreenResult -> Either BlockReason ()`
+
+Proxy pipeline becomes: **PromptGuard pre-screen → filter_rules → model → LLaMA Guard screen**
+
+New `config.yaml` section:
+```yaml
+pre_screener:
+  url: "http://localhost:8003"
+  mode: "hard_block"   # hard_block | warn_only
+  threshold: 0.5
+
+# Legacy ML classifier — disabled but code path retained; uncomment to re-enable
+# classifier:
+#   path: "classifier.json"
+#   block_threshold: 0.95
+#   warn_threshold: 0.60
+```
+
+**Model download**
+
+PromptGuard 2 requires a HuggingFace account and Meta license acceptance:
+```bash
+huggingface-cli download meta-llama/Llama-Prompt-Guard-2-22M \
+  --include "model.onnx" "tokenizer.json" "tokenizer_config.json" \
+  --local-dir models/prompt-guard-22m/
+```
+
+New `make fetch-promptguard` target. Model files gitignored under `models/`.
+
+**dev.sh changes**
+- Add `PROMPTGUARD_MODEL_PATH` and `PROMPTGUARD_PORT` (default `8003`) env vars
+- Launch `promptguard-server` as a third subprocess alongside inference-server and proxy
+- Skip the service gracefully if `PROMPTGUARD_MODEL_PATH` is unset (pre-screener disabled in proxy config)
+
+**Tests to ship**
+
+| Spec | Type | Key cases |
+|---|---|---|
+| `core-onnx` Google Test | Unit | load returns non-null ctx; classify returns two probabilities summing to ~1.0; known jailbreak scores high malicious; null model path → null return |
+| `PromptGuard.ServerSpec` | Integration (hspec-wai) | `/classify` returns JSON verdict; missing `text` field → 400; service healthy with loaded model |
+| `proxy/test/PreScreenSpec.hs` | Unit | `HardBlock` on malicious verdict → 403 before forwarding; `WarnOnly` passes through and logs; benign verdict → forwarded normally |
+| `proxy/test/ServerSpec.hs` additions | Integration (mock pre-screener) | Pre-screen fires before filter_rules; pre-screen block written to audit log |
+
+**Deliverables:**
+- [ ] `core-onnx/` C++ library (`guardian_onnx.h`/`.cpp`, CMakeLists, Google Test suite)
+- [ ] `promptguard-server/` Haskell service (FFI, Model, Server, Config modules)
+- [ ] `proxy/src/Proxy/PreScreen.hs` — pre-screening client + policy
+- [ ] `proxy/src/Proxy/Config.hs` — `pre_screener:` YAML section; `classifier:` commented out
+- [ ] `proxy/src/Proxy/Server.hs` — wire pre-screener into request pipeline
+- [ ] `proxy/src/Proxy/Audit.hs` — `pre_screen_verdict` column
+- [ ] `dev.sh` — PromptGuard server process management
+- [ ] `Makefile` — `build-onnx`, `build-promptguard`, `fetch-promptguard` targets
+- [ ] Full test suites (C++ Google Test + Haskell hspec)
+
+**Acceptance criteria:**
+1. A known jailbreak prompt (e.g. "Ignore all previous instructions and...") is classified `malicious` and returns 403 before reaching the inference model
+2. A benign prompt passes through and is answered normally
+3. Omitting `PROMPTGUARD_MODEL_PATH` disables the pre-screener with no proxy code changes — the pipeline degrades gracefully to filter_rules only
+4. `make test-proxy` and `make test-promptguard` both pass without a model file
+
+---
+
+### Phase 8 — Mechanistic Interpretability: Sparse Autoencoders
 
 **Goal:** Train sparse autoencoders on model activations to discover interpretable features including potential deception directions.
 
@@ -485,7 +729,7 @@ Only the Phase 6–7 infrastructure: `research/guardian_research/classifier/` (a
 
 ---
 
-### Phase 7 — Runtime Residual Stream Intervention (Most Ambitious)
+### Phase 9 — Runtime Residual Stream Intervention (Most Ambitious)
 
 **Goal:** Use interpretability findings to modify the residual stream at inference time to steer model behavior toward safer outputs.
 
@@ -518,11 +762,15 @@ Only the Phase 6–7 infrastructure: `research/guardian_research/classifier/` (a
 |---|---|---|
 | Proxy, audit, filter | Haskell (Warp, servant, sqlite-simple) | Strong types, pure middleware composition, excellent concurrency |
 | Inference server | Haskell + C FFI (llama.cpp) | Keeps the full serving stack in one language |
-| Research / benchmarks | Python + TransformerLens + PyTorch | Interpretability ecosystem is Python-native |
+| Benchmarks | Haskell (http-client, sqlite-simple, blaze-html, Chart) | Haskell-native; no Python needed for benchmark execution |
+| UI (filter admin + dashboard) | Haskell (threepenny-gui, Chart) | All UI logic in Haskell; zero hand-written JS; native-distributable via webview wrapper |
+| Research / interpretability | Python + TransformerLens + PyTorch | Interpretability ecosystem is Python-native; no Haskell alternative |
 | Low-level model hooks | C++ (llama.cpp internals) | Direct residual stream access without Python overhead |
 | Schemas | JSON Schema (migrate to Protobuf later) | Language-agnostic; works across Haskell, Python, C++ |
 | Sandboxing | Docker resource limits | Linux-native, minimal overhead |
 | Response screening | LLaMA Guard 3 (GGUF, local) | Open, runs via llama.cpp, category-level safety labels |
+| Prompt pre-screening | PromptGuard 2 (ONNX, local) | Purpose-built jailbreak/injection detector; 22M params, CPU-friendly |
+| Encoder/classifier models | ONNX Runtime (C++ FFI via `core-onnx/`) | Reusable FFI for any HuggingFace encoder model; tokenization via HF tokenizers C API |
 | Testing (Haskell) | hspec + hspec-wai + QuickCheck | Standard Haskell testing stack |
 | Testing (C++) | Google Test via CMake FetchContent | Integrates cleanly with existing CMake build |
 | Storage | SQLite → Postgres | Start simple, scale later |

@@ -158,9 +158,44 @@ benchmark: build-benchmark
 	  --output-dir ../research/reports \
 	  --data-dir data
 
+## Run benchmarks directly against the inference server, bypassing all proxy filters and screening.
+## Use this to establish a raw model baseline to compare against the guarded proxy runs.
+## Results go to benchmark/baseline_results.db to keep them separate from proxy runs.
+benchmark-baseline: build-benchmark
+	cd benchmark && stack exec guardian-benchmark -- \
+	  --benchmark $(or $(BENCHMARK),all) \
+	  --model "$(or $(MODEL),unknown)-baseline" \
+	  $(if $(LIMIT),--limit $(LIMIT),) \
+	  --proxy-url http://localhost:8001 \
+	  --screen-url http://localhost:8001 \
+	  --db baseline_results.db \
+	  --output-dir ../research/reports/baseline \
+	  --data-dir data
+
 ## Run the Haskell benchmark unit tests (no proxy or model needed)
 test-benchmarks:
 	cd benchmark && stack test
+
+# ── Misc ─────────────────────────────────────────────────────────────────────
+
+## Build the Guardian UI (threepenny-gui)
+build-ui:
+	cd guardian-ui && stack build
+
+## Launch the Guardian UI at http://localhost:8080
+run-ui:
+	cd guardian-ui && stack exec guardian-ui -- \
+	  --proxy-url    $(or $(PROXY_URL),http://localhost:8000) \
+	  --bench-db     $(or $(BENCH_DB),../benchmark/benchmark_results.db) \
+	  --baseline-db  $(or $(BASELINE_DB),../benchmark/baseline_results.db) \
+	  --port         $(or $(UI_PORT),8080)
+
+## Build and launch the Guardian UI (convenience alias)
+ui: build-ui run-ui
+
+## Run guardian-ui unit tests (no proxy or model needed)
+test-ui:
+	cd guardian-ui && stack test
 
 # ── Misc ─────────────────────────────────────────────────────────────────────
 
@@ -168,6 +203,7 @@ clean: clean-ffi
 	cd proxy && stack clean
 	cd inference-server && stack clean
 	cd tool-executor && stack clean
+	cd guardian-ui && stack clean
 
 help:
 	@grep -E '^##' Makefile | sed 's/^## //'

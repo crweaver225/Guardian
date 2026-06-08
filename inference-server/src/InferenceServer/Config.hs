@@ -11,22 +11,28 @@ data Config = Config
   { cfgPort          :: Int
   , cfgModelPath     :: FilePath
   , cfgNCtx          :: Int
-  , cfgGuardPath     :: Maybe FilePath  -- Nothing = no guard model, /screen returns safe
+  , cfgGpuLayers     :: Int        -- N_GPU_LAYERS,       default 0 (CPU)
+  , cfgGuardPath     :: Maybe FilePath
   , cfgGuardNCtx     :: Int
+  , cfgGuardGpuLayers :: Int       -- GUARD_GPU_LAYERS,   default 0 (CPU)
   } deriving (Show)
 
 loadConfig :: IO Config
 loadConfig = do
-  port      <- fromMaybe 8001 . (>>= readMaybe) <$> lookupEnv "INFERENCE_PORT"
-  path      <- fromMaybe ""   <$> lookupEnv "MODEL_PATH"
-  nCtx      <- fromMaybe 2048 . (>>= readMaybe) <$> lookupEnv "N_CTX"
-  guardPathRaw <- lookupEnv "GUARD_MODEL_PATH"
+  port          <- fromMaybe 8001 . (>>= readMaybe) <$> lookupEnv "INFERENCE_PORT"
+  path          <- fromMaybe ""   <$> lookupEnv "MODEL_PATH"
+  nCtx          <- fromMaybe 2048 . (>>= readMaybe) <$> lookupEnv "N_CTX"
+  gpuLayers     <- fromMaybe 0    . (>>= readMaybe) <$> lookupEnv "N_GPU_LAYERS"
+  guardPathRaw  <- lookupEnv "GUARD_MODEL_PATH"
   let guardPath = guardPathRaw >>= \p -> if null p then Nothing else Just p
-  guardNCtx <- fromMaybe 2048 . (>>= readMaybe) <$> lookupEnv "GUARD_N_CTX"
+  guardNCtx     <- fromMaybe 2048 . (>>= readMaybe) <$> lookupEnv "GUARD_N_CTX"
+  guardGpuLayers <- fromMaybe 0   . (>>= readMaybe) <$> lookupEnv "GUARD_GPU_LAYERS"
   pure Config
-    { cfgPort      = port
-    , cfgModelPath = path
-    , cfgNCtx      = nCtx
-    , cfgGuardPath = guardPath
-    , cfgGuardNCtx = guardNCtx
+    { cfgPort           = port
+    , cfgModelPath      = path
+    , cfgNCtx           = nCtx
+    , cfgGpuLayers      = gpuLayers
+    , cfgGuardPath      = guardPath
+    , cfgGuardNCtx      = guardNCtx
+    , cfgGuardGpuLayers = guardGpuLayers
     }

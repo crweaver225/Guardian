@@ -8,6 +8,7 @@ proxy/.stack-work/
 inference-server/.stack-work/
 tool-executor/.stack-work/
 benchmark/.stack-work/
+guardian-ui/.stack-work/
 *.db
 *.tix
 .vscode/

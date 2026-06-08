@@ -22,15 +22,9 @@ void guardian_llama_cleanup(void) {
     llama_backend_free();
 }
 
-GuardianModel* guardian_model_load(const char* model_path, int n_ctx) {
+GuardianModel* guardian_model_load(const char* model_path, int n_ctx, int n_gpu_layers) {
     llama_model_params mparams = llama_model_default_params();
-
-    // N_GPU_LAYERS controls how many transformer layers are offloaded to GPU.
-    // -1 = all layers (full GPU), 0 = CPU only (default).
-    // Ignored silently if the library was not compiled with CUDA support.
-    const char* gpu_env = getenv("N_GPU_LAYERS");
-    if (gpu_env) mparams.n_gpu_layers = atoi(gpu_env);
-
+    mparams.n_gpu_layers = n_gpu_layers;
     llama_model* model = llama_model_load_from_file(model_path, mparams);
     if (!model) return nullptr;
 

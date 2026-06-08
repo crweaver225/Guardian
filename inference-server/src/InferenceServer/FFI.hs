@@ -27,7 +27,7 @@ foreign import ccall "guardian_llama_cleanup"
   c_guardian_llama_cleanup :: IO ()
 
 foreign import ccall "guardian_model_load"
-  c_guardian_model_load :: CString -> CInt -> IO (Ptr GuardianModel)
+  c_guardian_model_load :: CString -> CInt -> CInt -> IO (Ptr GuardianModel)
 
 foreign import ccall "guardian_model_free"
   c_guardian_model_free :: Ptr GuardianModel -> IO ()

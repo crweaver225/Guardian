@@ -34,9 +34,10 @@ data ModelError
 
 instance Exception ModelError
 
-loadModel :: FilePath -> Int -> IO Model
-loadModel path nCtx = do
-  ptr <- withCString path $ \p -> c_guardian_model_load p (fromIntegral nCtx)
+loadModel :: FilePath -> Int -> Int -> IO Model
+loadModel path nCtx gpuLayers = do
+  ptr <- withCString path $ \p ->
+    c_guardian_model_load p (fromIntegral nCtx) (fromIntegral gpuLayers)
   if ptr == nullPtr
     then throwIO (ModelLoadError path)
     else do
@@ -46,8 +47,8 @@ loadModel path nCtx = do
 freeModel :: Model -> IO ()
 freeModel m = c_guardian_model_free (_ptr m)
 
-withModel :: FilePath -> Int -> (Model -> IO a) -> IO a
-withModel path nCtx = bracket (loadModel path nCtx) freeModel
+withModel :: FilePath -> Int -> Int -> (Model -> IO a) -> IO a
+withModel path nCtx gpuLayers = bracket (loadModel path nCtx gpuLayers) freeModel
 
 complete :: Model -> Text -> Int -> Double -> IO Text
 complete m prompt maxTokens temperature =

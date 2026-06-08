@@ -27,6 +27,7 @@ import           Network.HTTP.Types         (hContentType)
 import           Servant
 import           Servant.Types.SourceT      (SourceT (..), StepT (..))
 
+import           Proxy.Admin                (AdminAPI, adminServer)
 import           Proxy.Agent                (AgentRequest (..), AgentResponse (..),
                                              runAgent)
 import           Proxy.Audit                (insertAgentAuditRecord, insertAuditRecord,
@@ -52,6 +53,7 @@ type ProxyAPI
   :<|> "health"                  :> Get  '[JSON] Text
   :<|> "audit"                   :> QueryParam "limit" Int :> Get '[JSON] [AuditRecord]
   :<|> "audit" :> "agent"        :> QueryParam "limit" Int :> Get '[JSON] [AgentAuditRecord]
+  :<|> AdminAPI
 
 makeApp :: Config -> Connection -> Manager -> Maybe Screener -> IO Application
 makeApp cfg conn mgr mScreener = do
@@ -90,6 +92,7 @@ proxyServer cfg conn mgr mScreener inferStatus toolStatus
   :<|> handleHealth
   :<|> handleAudit conn
   :<|> handleAgentAudit conn
+  :<|> adminServer (cfgConfigPath cfg)
 
 handleHealth :: Handler Text
 handleHealth = pure "ok"

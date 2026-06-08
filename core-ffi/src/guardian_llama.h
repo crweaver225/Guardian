@@ -30,10 +30,12 @@ void guardian_llama_cleanup(void);
 
 /*
  * Load a GGUF model from disk.
- * n_ctx: context window size (e.g. 2048, 4096).
+ * n_ctx:       context window size (e.g. 2048, 4096).
+ * n_gpu_layers: number of transformer layers to offload to GPU.
+ *              -1 = all layers, 0 = CPU only.
  * Returns NULL on failure.
  */
-GuardianModel* guardian_model_load(const char* model_path, int n_ctx);
+GuardianModel* guardian_model_load(const char* model_path, int n_ctx, int n_gpu_layers);
 void           guardian_model_free(GuardianModel* model);
 
 /*

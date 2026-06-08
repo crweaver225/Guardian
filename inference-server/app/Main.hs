@@ -20,9 +20,11 @@ main = do
   putStrLn $ "Guardian Inference Server listening on :" <> show (cfgPort cfg)
   putStrLn $ "  → model      : " <> cfgModelPath cfg
   putStrLn $ "  → n_ctx      : " <> show (cfgNCtx cfg)
+  putStrLn $ "  → gpu layers : " <> show (cfgGpuLayers cfg)
   putStrLn $ "  → guard model: " <> maybe "disabled" id (cfgGuardPath cfg)
+  putStrLn $ "  → guard gpu  : " <> show (cfgGuardGpuLayers cfg)
 
-  withModel (cfgModelPath cfg) (cfgNCtx cfg) $ \model ->
+  withModel (cfgModelPath cfg) (cfgNCtx cfg) (cfgGpuLayers cfg) $ \model ->
     withOptionalGuard cfg $ \mGuard -> do
       putStrLn "Model(s) loaded — ready"
       run (cfgPort cfg) (makeApp model mGuard)
@@ -34,6 +36,6 @@ withOptionalGuard :: Config -> (Maybe Model -> IO b) -> IO b
 withOptionalGuard cfg k = case cfgGuardPath cfg of
   Nothing   -> k Nothing
   Just path -> bracket
-    (loadModel path (cfgGuardNCtx cfg))
+    (loadModel path (cfgGuardNCtx cfg) (cfgGuardGpuLayers cfg))
     freeModel
     (k . Just)

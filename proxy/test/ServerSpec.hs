@@ -29,6 +29,7 @@ testConfig = Config
   { cfgPort             = 8000
   , cfgModelServer      = "http://127.0.0.1:19999"
   , cfgDbPath           = ":memory:"
+  , cfgConfigPath       = "config.yaml"
   , cfgFilterRules      = []
   , cfgClassifier       = Nothing
   , cfgToolExecutorUrl  = Nothing
