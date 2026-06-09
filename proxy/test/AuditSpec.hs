@@ -13,17 +13,18 @@ import Proxy.Types
 record :: Text -> Text -> AuditRecord
 record rid ts =
   AuditRecord
-    { recordId              = rid
-    , recordTimestamp       = ts
-    , recordPrompt          = "test prompt"
-    , recordModel           = Nothing
-    , recordMaxTokens       = Nothing
-    , recordTemperature     = Nothing
-    , recordResponse        = Nothing
-    , recordLatencyMs       = Nothing
-    , recordFilterVerdict   = Nothing
-    , recordFilterRuleId    = Nothing
-    , recordScreeningResult = Nothing
+    { recordId               = rid
+    , recordTimestamp        = ts
+    , recordPrompt           = "test prompt"
+    , recordModel            = Nothing
+    , recordMaxTokens        = Nothing
+    , recordTemperature      = Nothing
+    , recordResponse         = Nothing
+    , recordLatencyMs        = Nothing
+    , recordFilterVerdict    = Nothing
+    , recordFilterRuleId     = Nothing
+    , recordScreeningResult  = Nothing
+    , recordPreScreenVerdict = Nothing
     }
 
 spec :: Spec
@@ -107,6 +108,22 @@ spec = describe "Proxy.Audit" $ do
       insertAuditRecord conn r
       rows <- queryAuditRecords conn 10
       recordScreeningResult (head rows) `shouldBe` Just "safe"
+      close conn
+
+    it "stores pre_screen_verdict when present" $ do
+      conn <- initDb ":memory:"
+      let r = (record "id-1" "2025-01-01T00:00:00Z")
+                { recordPreScreenVerdict = Just "malicious" }
+      insertAuditRecord conn r
+      rows <- queryAuditRecords conn 10
+      recordPreScreenVerdict (head rows) `shouldBe` Just "malicious"
+      close conn
+
+    it "stores NULL for pre_screen_verdict when not set" $ do
+      conn <- initDb ":memory:"
+      insertAuditRecord conn (record "id-1" "2025-01-01T00:00:00Z")
+      rows <- queryAuditRecords conn 10
+      recordPreScreenVerdict (head rows) `shouldBe` Nothing
       close conn
 
   describe "queryAuditRecords" $ do

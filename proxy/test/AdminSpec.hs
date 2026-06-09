@@ -127,7 +127,7 @@ adminApiSpec = describe "Admin API" $ do
           , cfgHealthIntervalMs = 60000
           , cfgScreener         = Nothing
           }
-    app <- makeApp cfg conn mgr Nothing
+    app <- makeApp cfg conn mgr Nothing Nothing
     writeRules cfgPath sampleRules
     pure (cfgPath, app)
 

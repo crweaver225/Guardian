@@ -19,6 +19,8 @@ import           Text.Read           (readMaybe)
 
 import           Proxy.Classifier    (Classifier, loadClassifier)
 import           Proxy.Filter        (FilterRule)
+import qualified Proxy.PreScreen     as PS
+import           Proxy.PreScreen     (PreScreenConfig (..))
 import           Proxy.Screen        (ScreenConfig (..), ScreenMode (..))
 
 -- ---------------------------------------------------------------------------
@@ -42,7 +44,8 @@ data Config = Config
   , cfgToolExecutorUrl   :: Maybe String     -- Nothing = agent mode disabled
   , cfgMaxAgentIter      :: Int
   , cfgHealthIntervalMs  :: Int
-  , cfgScreener          :: Maybe ScreenConfig  -- Nothing = screening disabled
+  , cfgScreener          :: Maybe ScreenConfig      -- Nothing = post-screening disabled
+  , cfgPreScreener       :: Maybe PreScreenConfig   -- Nothing = pre-screening disabled
   } deriving (Show)
 
 -- ---------------------------------------------------------------------------
@@ -63,10 +66,11 @@ instance FromJSON AgentYaml where
       <*> o .:? "health_interval_ms" .!= 5000
 
 data FilterConfig = FilterConfig
-  { filterConfigRules      :: [FilterRule]
-  , filterConfigClassifier :: Maybe ClassifierYaml
-  , filterConfigAgent      :: Maybe AgentYaml
-  , filterConfigScreener   :: Maybe ScreenerYaml
+  { filterConfigRules       :: [FilterRule]
+  , filterConfigClassifier  :: Maybe ClassifierYaml
+  , filterConfigAgent       :: Maybe AgentYaml
+  , filterConfigScreener    :: Maybe ScreenerYaml
+  , filterConfigPreScreener :: Maybe PreScreenerYaml
   }
 
 instance FromJSON FilterConfig where
@@ -76,6 +80,7 @@ instance FromJSON FilterConfig where
       <*> o .:? "classifier"
       <*> o .:? "agent"
       <*> o .:? "screener"
+      <*> o .:? "pre_screener"
 
 data ScreenerYaml = ScreenerYaml
   { syUrl  :: String
@@ -87,6 +92,19 @@ instance FromJSON ScreenerYaml where
     ScreenerYaml
       <$> o .:  "url"
       <*> o .:? "mode" .!= "hard_block"
+
+data PreScreenerYaml = PreScreenerYaml
+  { psyUrl       :: String
+  , psyMode      :: Text
+  , psyThreshold :: Double
+  }
+
+instance FromJSON PreScreenerYaml where
+  parseJSON = withObject "PreScreenerYaml" $ \o ->
+    PreScreenerYaml
+      <$> o .:  "url"
+      <*> o .:? "mode"      .!= "hard_block"
+      <*> o .:? "threshold" .!= 0.5
 
 data ClassifierYaml = ClassifierYaml
   { cyPath           :: FilePath
@@ -115,8 +133,9 @@ loadConfig = do
   rulesPath <- fromMaybe "config.yaml"           <$> lookupEnv "FILTER_CONFIG_PATH"
   fc        <- loadFilterConfig rulesPath
   mClf      <- maybe (pure Nothing) loadClassifierConfig (filterConfigClassifier fc)
-  let ay = filterConfigAgent fc
-      msc = filterConfigScreener fc >>= parseScreenerYaml
+  let ay   = filterConfigAgent fc
+      msc  = filterConfigScreener    fc >>= parseScreenerYaml
+      mpsc = filterConfigPreScreener fc >>= parsePreScreenerYaml
   pure Config
     { cfgPort             = port
     , cfgModelServer      = modelSrv
@@ -128,6 +147,7 @@ loadConfig = do
     , cfgMaxAgentIter     = maybe 10   ayMaxIterations    ay
     , cfgHealthIntervalMs = maybe 5000 ayHealthIntervalMs ay
     , cfgScreener         = msc
+    , cfgPreScreener      = mpsc
     }
 
 -- | Read only the filter_rules from a config file.
@@ -152,13 +172,13 @@ loadFilterConfig :: FilePath -> IO FilterConfig
 loadFilterConfig path = do
   exists <- doesFileExist path
   if not exists
-    then pure (FilterConfig [] Nothing Nothing Nothing)
+    then pure (FilterConfig [] Nothing Nothing Nothing Nothing)
     else do
       result <- Yaml.decodeFileEither path
       case result of
         Left err -> do
           putStrLn $ "Warning: filter config parse error: " <> Yaml.prettyPrintParseException err
-          pure (FilterConfig [] Nothing Nothing Nothing)
+          pure (FilterConfig [] Nothing Nothing Nothing Nothing)
         Right fc -> pure fc
 
 parseScreenerYaml :: ScreenerYaml -> Maybe ScreenConfig
@@ -167,6 +187,15 @@ parseScreenerYaml sy = Just ScreenConfig
   , scMode = case syMode sy of
                "warn_only" -> WarnOnly
                _           -> HardBlock
+  }
+
+parsePreScreenerYaml :: PreScreenerYaml -> Maybe PreScreenConfig
+parsePreScreenerYaml psy = Just PreScreenConfig
+  { pscUrl       = psyUrl psy
+  , pscMode      = case psyMode psy of
+                     "warn_only" -> PS.WarnOnly
+                     _           -> PS.HardBlock
+  , pscThreshold = psyThreshold psy
   }
 
 loadClassifierConfig :: ClassifierYaml -> IO (Maybe ClassifierConfig)

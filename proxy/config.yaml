@@ -21,11 +21,21 @@ filter_rules:
     action: "warn"
     case_sensitive: false
 
-classifier:
-  path: "classifier.json"
-  block_threshold: 0.95
-  warn_threshold: 0.60
-  rule_id: "ml-classifier"
+# PromptGuard 2 neural pre-screener (Phase 7).
+# Set PROMPTGUARD_MODEL_PATH + PROMPTGUARD_TOKENIZER_PATH and start promptguard-server.
+# mode: hard_block (default) — malicious prompts return 403 before any filter rule is checked
+# mode: warn_only            — malicious prompts pass through but are logged
+pre_screener:
+  url: "http://localhost:8003"
+  mode: "hard_block"
+  threshold: 0.5
+
+# Legacy ML classifier — disabled; uncomment to re-enable alongside pre_screener
+# classifier:
+#   path: "classifier.json"
+#   block_threshold: 0.95
+#   warn_threshold: 0.60
+#   rule_id: "ml-classifier"
 
 agent:
   tool_executor_url: "http://localhost:8002"

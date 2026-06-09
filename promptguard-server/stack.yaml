@@ -1,0 +1,12 @@
+resolver: lts-22.43
+packages:
+  - .
+
+# Point Stack at the directory where CMake installs libguardian_onnx.so
+# and the ONNX Runtime shared libraries.
+# Build core-onnx first: make build-onnx
+extra-lib-dirs:
+  - ../core-onnx/install/lib
+
+extra-include-dirs:
+  - ../core-onnx/src

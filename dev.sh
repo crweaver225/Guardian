@@ -1,19 +1,22 @@
 #!/usr/bin/env bash
-# dev.sh — start the Guardian stack locally (inference server + proxy).
+# dev.sh — start the Guardian stack locally (inference server + proxy + promptguard-server).
 #
 # Usage:
 #   ./dev.sh                   start everything
 #   ./dev.sh --stop            kill a running stack
 #
 # Environment (can also be set in .env in the project root):
-#   MODEL_PATH          path to generation model GGUF (required)
-#   GUARD_MODEL_PATH    path to LLaMA Guard GGUF     (optional, enables screening)
-#   INFERENCE_PORT      default 8001
-#   PROXY_PORT          default 8000
-#   N_CTX               generation model context size, default 2048
-#   GUARD_N_CTX         guard model context size,      default 4096
-#   N_GPU_LAYERS        GPU layers for main model     (auto-detected if unset)
-#   GUARD_GPU_LAYERS    GPU layers for guard model    (default 0 — CPU)
+#   MODEL_PATH                path to generation model GGUF (required)
+#   GUARD_MODEL_PATH          path to LLaMA Guard GGUF     (optional, enables screening)
+#   PROMPTGUARD_MODEL_PATH    path to PromptGuard 2 ONNX   (optional, enables pre-screening)
+#   PROMPTGUARD_TOKENIZER_PATH path to PromptGuard tokenizer.json (required when model set)
+#   INFERENCE_PORT            default 8001
+#   PROXY_PORT                default 8000
+#   PROMPTGUARD_PORT          default 8003
+#   N_CTX                     generation model context size, default 2048
+#   GUARD_N_CTX               guard model context size,      default 4096
+#   N_GPU_LAYERS              GPU layers for main model     (auto-detected if unset)
+#   GUARD_GPU_LAYERS          GPU layers for guard model    (default 0 — CPU)
 
 set -euo pipefail
 
@@ -39,10 +42,14 @@ fi
 # ── Defaults ─────────────────────────────────────────────────────────────────
 
 FFI_LIB_DIR="${FFI_LIB_DIR:-$SCRIPT_DIR/core-ffi/install/lib}"
+ONNX_LIB_DIR="${ONNX_LIB_DIR:-$SCRIPT_DIR/core-onnx/install/lib}"
 MODEL_PATH="${MODEL_PATH:-$SCRIPT_DIR/models/phi3.gguf}"
 GUARD_MODEL_PATH="${GUARD_MODEL_PATH:-}"
+PROMPTGUARD_MODEL_PATH="${PROMPTGUARD_MODEL_PATH:-}"
+PROMPTGUARD_TOKENIZER_PATH="${PROMPTGUARD_TOKENIZER_PATH:-}"
 INFERENCE_PORT="${INFERENCE_PORT:-8001}"
 PROXY_PORT="${PROXY_PORT:-8000}"
+PROMPTGUARD_PORT="${PROMPTGUARD_PORT:-8003}"
 N_CTX="${N_CTX:-2048}"
 GUARD_N_CTX="${GUARD_N_CTX:-4096}"
 GUARD_GPU_LAYERS="${GUARD_GPU_LAYERS:-0}"
@@ -136,6 +143,18 @@ else
   warn "Guard model: disabled (set GUARD_MODEL_PATH to enable screening)"
 fi
 
+if [[ -n "$PROMPTGUARD_MODEL_PATH" ]]; then
+  [[ -f "$PROMPTGUARD_MODEL_PATH" ]] \
+    || fail "PromptGuard model not found: $PROMPTGUARD_MODEL_PATH"
+  [[ -n "$PROMPTGUARD_TOKENIZER_PATH" && -f "$PROMPTGUARD_TOKENIZER_PATH" ]] \
+    || fail "PromptGuard tokenizer not found — set PROMPTGUARD_TOKENIZER_PATH"
+  [[ -f "$ONNX_LIB_DIR/libguardian_onnx.so" ]] \
+    || fail "ONNX FFI library not found at $ONNX_LIB_DIR — run: make build-onnx"
+  ok "PromptGuard model: $(basename "$PROMPTGUARD_MODEL_PATH")"
+else
+  warn "PromptGuard: disabled (set PROMPTGUARD_MODEL_PATH + PROMPTGUARD_TOKENIZER_PATH to enable)"
+fi
+
 mkdir -p "$LOG_DIR"
 : > "$PID_FILE"
 
@@ -180,6 +199,46 @@ if [[ $READY -eq 0 ]]; then
 fi
 echo -e " ${GREEN}ready${NC}"
 
+# ── Start PromptGuard server (optional) ───────────────────────────────────────
+
+if [[ -n "$PROMPTGUARD_MODEL_PATH" ]]; then
+  echo ""
+  echo -e "${BOLD}Starting PromptGuard server...${NC}"
+  echo "  log → $LOG_DIR/promptguard.log"
+
+  (
+    cd "$SCRIPT_DIR/promptguard-server"
+    export LD_LIBRARY_PATH="$ONNX_LIB_DIR:${LD_LIBRARY_PATH:-}"
+    export PROMPTGUARD_MODEL_PATH PROMPTGUARD_TOKENIZER_PATH PROMPTGUARD_PORT
+    exec stack exec guardian-promptguard
+  ) > "$LOG_DIR/promptguard.log" 2>&1 &
+
+  PROMPTGUARD_PID=$!
+  echo "$PROMPTGUARD_PID" >> "$PID_FILE"
+
+  echo -n "  waiting for PromptGuard server"
+  READY=0
+  for _ in $(seq 1 30); do
+    if curl -sf "http://localhost:$PROMPTGUARD_PORT/health" >/dev/null 2>&1; then
+      READY=1; break
+    fi
+    if ! kill -0 "$PROMPTGUARD_PID" 2>/dev/null; then
+      echo -e " ${RED}crashed${NC}"
+      tail -20 "$LOG_DIR/promptguard.log" | sed 's/^/    /'
+      exit 1
+    fi
+    echo -n "."
+    sleep 1
+  done
+
+  if [[ $READY -eq 0 ]]; then
+    echo -e " ${RED}timed out${NC}"
+    echo "  Check: $LOG_DIR/promptguard.log"
+    exit 1
+  fi
+  echo -e " ${GREEN}ready${NC}"
+fi
+
 # ── Start proxy ───────────────────────────────────────────────────────────────
 
 echo -e "${BOLD}Starting proxy...${NC}"
@@ -223,6 +282,9 @@ echo ""
 echo -e "${GREEN}${BOLD}Guardian is running${NC}"
 echo "  Proxy:            http://localhost:$PROXY_PORT"
 echo "  Inference server: http://localhost:$INFERENCE_PORT"
+if [[ -n "$PROMPTGUARD_MODEL_PATH" ]]; then
+  echo "  PromptGuard:      http://localhost:$PROMPTGUARD_PORT"
+fi
 echo ""
 echo "  Follow logs:  tail -f $LOG_DIR/inference.log $LOG_DIR/proxy.log"
 echo "  Smoke test:   curl -s http://localhost:$PROXY_PORT/complete -d '{\"prompt\":\"hello\",\"max_tokens\":32}' -H 'Content-Type: application/json'"

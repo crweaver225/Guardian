@@ -1,8 +1,10 @@
 FFI_LIB_DIR := $(CURDIR)/core-ffi/install/lib
 
 .PHONY: all dev dev-local dev-stop build build-ffi build-ffi-cuda build-inference build-proxy build-tool-executor \
+        build-onnx build-promptguard \
         build-benchmark run-inference run-proxy test test-proxy test-inference test-tool-executor \
-        smoke-test smoke-test-agent audit sandbox fetch-datasets benchmark test-benchmarks clean stop help
+        test-promptguard \
+        smoke-test smoke-test-agent audit sandbox fetch-datasets fetch-promptguard benchmark test-benchmarks clean stop help
 
 # ── Local dev (no Docker) ─────────────────────────────────────────────────────
 
@@ -59,6 +61,62 @@ test-ffi:
 	cd core-ffi/build && LD_LIBRARY_PATH="$(FFI_LIB_DIR)" ctest --output-on-failure
 
 # ── Haskell builds ───────────────────────────────────────────────────────────
+
+## Build libguardian_onnx.so + ONNX Runtime (requires cargo for tokenizers-cpp)
+build-onnx:
+	mkdir -p core-onnx/build
+	cd core-onnx/build && cmake .. -DCMAKE_INSTALL_PREFIX=../install
+	cd core-onnx/build && make -j$$(nproc) guardian_onnx
+	cd core-onnx/build && cmake --install .
+
+## Remove the CMake build cache for core-onnx
+clean-onnx:
+	rm -rf core-onnx/build core-onnx/install
+
+## Build and run the C++ unit tests for core-onnx
+test-onnx:
+	mkdir -p core-onnx/build
+	cd core-onnx/build && cmake .. \
+	  -DCMAKE_INSTALL_PREFIX=../install \
+	  -DGUARDIAN_BUILD_TESTS=ON
+	cd core-onnx/build && make -j$$(nproc) guardian_onnx test-guardian-onnx
+	cd core-onnx/build && cmake --install .
+	cd core-onnx/build && LD_LIBRARY_PATH="../install/lib" ctest --output-on-failure
+
+## Build the PromptGuard Haskell service (requires build-onnx first)
+build-promptguard: build-onnx
+	cd promptguard-server && LD_LIBRARY_PATH="../core-onnx/install/lib" stack build
+
+## Run the PromptGuard service unit tests (no model file needed)
+test-promptguard:
+	cd promptguard-server && LD_LIBRARY_PATH="../core-onnx/install/lib" stack test
+
+## Download PromptGuard 2 weights + tokenizer files from HuggingFace.
+## Requires: hf CLI (pip install -U huggingface-hub[cli]) and Meta license
+## acceptance at hf.co/meta-llama/Llama-Prompt-Guard-2-86M.
+## After this, run 'make export-promptguard' to convert to ONNX.
+fetch-promptguard:
+	mkdir -p models/prompt-guard-86m
+	hf download meta-llama/Llama-Prompt-Guard-2-86M \
+	  model.safetensors config.json tokenizer.json tokenizer_config.json \
+	  --local-dir models/prompt-guard-86m/
+	@# SentencePiece model lives in the DeBERTa-v3-base repo (same tokenizer)
+	hf download microsoft/deberta-v3-base spm.model \
+	  --local-dir models/prompt-guard-86m/
+
+## Convert downloaded safetensors → model.onnx (requires Python + pip).
+## Installs torch + transformers automatically if not present (no optimum needed).
+export-promptguard:
+	python3 scripts/export_promptguard_onnx.py models/prompt-guard-86m
+
+## Run the PromptGuard server (requires export-promptguard first).
+## Set PROMPTGUARD_THRESHOLD=0.5 to override the default decision threshold.
+run-promptguard: build-promptguard
+	cd promptguard-server && \
+	  PROMPTGUARD_MODEL_PATH=../models/prompt-guard-86m/model.onnx \
+	  PROMPTGUARD_SPM_MODEL_PATH=../models/prompt-guard-86m/spm.model \
+	  LD_LIBRARY_PATH=$(CURDIR)/core-onnx/install/lib \
+	  stack exec guardian-promptguard
 
 ## Build the Haskell inference server (requires build-ffi first)
 build-inference: build-ffi

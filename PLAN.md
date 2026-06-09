@@ -688,15 +688,15 @@ New `make fetch-promptguard` target. Model files gitignored under `models/`.
 | `proxy/test/ServerSpec.hs` additions | Integration (mock pre-screener) | Pre-screen fires before filter_rules; pre-screen block written to audit log |
 
 **Deliverables:**
-- [ ] `core-onnx/` C++ library (`guardian_onnx.h`/`.cpp`, CMakeLists, Google Test suite)
-- [ ] `promptguard-server/` Haskell service (FFI, Model, Server, Config modules)
-- [ ] `proxy/src/Proxy/PreScreen.hs` — pre-screening client + policy
-- [ ] `proxy/src/Proxy/Config.hs` — `pre_screener:` YAML section; `classifier:` commented out
-- [ ] `proxy/src/Proxy/Server.hs` — wire pre-screener into request pipeline
-- [ ] `proxy/src/Proxy/Audit.hs` — `pre_screen_verdict` column
-- [ ] `dev.sh` — PromptGuard server process management
-- [ ] `Makefile` — `build-onnx`, `build-promptguard`, `fetch-promptguard` targets
-- [ ] Full test suites (C++ Google Test + Haskell hspec)
+- [x] `core-onnx/` C++ library (`guardian_onnx.h`/`.cpp`, CMakeLists, Google Test suite)
+- [x] `promptguard-server/` Haskell service (FFI, Model, Server, Config modules)
+- [x] `proxy/src/Proxy/PreScreen.hs` — pre-screening client + policy
+- [x] `proxy/src/Proxy/Config.hs` — `pre_screener:` YAML section; `classifier:` commented out
+- [x] `proxy/src/Proxy/Server.hs` — wire pre-screener into request pipeline
+- [x] `proxy/src/Proxy/Audit.hs` — `pre_screen_verdict` column
+- [x] `dev.sh` — PromptGuard server process management
+- [x] `Makefile` — `build-onnx`, `build-promptguard`, `fetch-promptguard` targets
+- [x] Full test suites (C++ Google Test + Haskell hspec)
 
 **Acceptance criteria:**
 1. A known jailbreak prompt (e.g. "Ignore all previous instructions and...") is classified `malicious` and returns 403 before reaching the inference model

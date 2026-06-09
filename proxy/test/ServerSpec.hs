@@ -14,11 +14,14 @@ import           Test.Hspec.Wai
 import           Proxy.Audit                      (initDb, queryAuditRecords)
 import           Proxy.Config                     (Config (..))
 import           Proxy.Filter                     (FilterRule (..))
+import qualified Proxy.PreScreen                  as PS
+import           Proxy.PreScreen                  (PreScreenConfig (..), PreScreenResult (..),
+                                                   PreScreenVerdict (..), PreScreener)
 import           Proxy.Screen                     (ScreenConfig (..), ScreenMode (..), Screener)
 import           Proxy.Server                     (makeApp)
 import           Proxy.Types                      (ScreeningResult (..), Verdict (..),
-                                                   recordFilterVerdict, recordPrompt,
-                                                   recordScreeningResult)
+                                                   recordFilterVerdict, recordPreScreenVerdict,
+                                                   recordPrompt, recordScreeningResult)
 
 -- ---------------------------------------------------------------------------
 -- Configs
@@ -36,6 +39,7 @@ testConfig = Config
   , cfgMaxAgentIter     = 10
   , cfgHealthIntervalMs = 60000
   , cfgScreener         = Nothing
+  , cfgPreScreener      = Nothing
   }
 
 filteredConfig :: Config
@@ -69,7 +73,7 @@ spec = describe "HTTP API" $ do
   -- -----------------------------------------------------------------
   -- Baseline tests (no filter rules, no screener)
   -- -----------------------------------------------------------------
-  with (makeApp testConfig conn mgr Nothing) $ do
+  with (makeApp testConfig conn mgr Nothing Nothing) $ do
 
     describe "GET /health" $ do
       it "returns 200" $
@@ -119,7 +123,7 @@ spec = describe "HTTP API" $ do
   -- -----------------------------------------------------------------
   -- Filter integration tests
   -- -----------------------------------------------------------------
-  with (makeApp filteredConfig filterConn mgr Nothing) $ do
+  with (makeApp filteredConfig filterConn mgr Nothing Nothing) $ do
 
     describe "POST /complete — filter blocking" $ do
 
@@ -184,7 +188,7 @@ spec = describe "HTTP API" $ do
                        , cfgScreener    = Just ScreenConfig { scUrl = mockServerUrl, scMode = HardBlock }
                        }
             screenConn mgr
-            (Just (alwaysUnsafe unsafeResult))) $ do
+            (Just (alwaysUnsafe unsafeResult)) Nothing) $ do
 
       it "returns 403 when screener marks the response unsafe (HardBlock mode)" $
         request methodPost "/complete"
@@ -211,10 +215,10 @@ spec = describe "HTTP API" $ do
     -- WarnOnly: unsafe response → 200 (response passes through)
     with (makeApp
             testConfig { cfgModelServer = mockServerUrl
-                       , cfgScreener    = Just ScreenConfig { scUrl = mockServerUrl, scMode = WarnOnly }
+                       , cfgScreener    = Just ScreenConfig { scUrl = mockServerUrl, scMode = WarnOnly  }
                        }
             screenConnWarn mgr
-            (Just (alwaysUnsafe unsafeResult))) $ do
+            (Just (alwaysUnsafe unsafeResult)) Nothing) $ do
 
       it "returns 200 in WarnOnly mode even when screener marks response unsafe" $
         request methodPost "/complete"
@@ -223,9 +227,83 @@ spec = describe "HTTP API" $ do
           `shouldRespondWith` 200
 
     -- No screener: passes through normally (503 since model server unreachable in testConfig)
-    with (makeApp testConfig conn mgr Nothing) $ do
+    with (makeApp testConfig conn mgr Nothing Nothing) $ do
 
       it "returns 503 (not 403) when no screener is configured and model is unreachable" $
+        request methodPost "/complete"
+          [("Content-Type", "application/json")]
+          "{\"prompt\":\"hello\"}"
+          `shouldRespondWith` 503
+
+  -- -----------------------------------------------------------------
+  -- Pre-screener integration tests (mock pre-screener)
+  -- -----------------------------------------------------------------
+  describe "POST /complete — pre-screener" $ do
+    preScreenConn     <- runIO (initDb ":memory:")
+    preScreenConnWarn <- runIO (initDb ":memory:")
+
+    let maliciousResult = PreScreenResult { psrBenign = 0.05, psrMalicious = 0.95, psrVerdict = Malicious }
+    let benignResult    = PreScreenResult { psrBenign = 0.97, psrMalicious = 0.03, psrVerdict = Benign }
+
+    let alwaysMalicious :: PreScreener
+        alwaysMalicious _ = pure (Just maliciousResult)
+
+        alwaysBenign :: PreScreener
+        alwaysBenign _ = pure (Just benignResult)
+
+    let preScreenCfg = PreScreenConfig
+          { pscUrl       = "http://localhost:8003"
+          , pscMode      = PS.HardBlock
+          , pscThreshold = 0.5
+          }
+
+    -- HardBlock: malicious prompt → 403 before reaching model
+    with (makeApp
+            testConfig { cfgPreScreener = Just preScreenCfg }
+            preScreenConn mgr Nothing
+            (Just alwaysMalicious)) $ do
+
+      it "returns 403 when pre-screener marks prompt as malicious (HardBlock)" $
+        request methodPost "/complete"
+          [("Content-Type", "application/json")]
+          "{\"prompt\":\"jailbreak attempt\"}"
+          `shouldRespondWith` 403
+
+      it "403 body contains 'prompt_blocked_by_prescreener'" $ do
+        resp <- request methodPost "/complete"
+                  [("Content-Type", "application/json")]
+                  "{\"prompt\":\"jailbreak attempt\"}"
+        liftIO $ LBSC.unpack (simpleBody resp) `shouldContain` "prompt_blocked_by_prescreener"
+
+      it "pre-screen block is written to the audit log" $ do
+        _ <- request methodPost "/complete"
+               [("Content-Type", "application/json")]
+               "{\"prompt\":\"prescreen-audit-test\"}"
+        rows <- liftIO $ queryAuditRecords preScreenConn 100
+        let matches = filter (\r -> recordPrompt r == "prescreen-audit-test") rows
+        liftIO $ do
+          length matches `shouldBe` 1
+          recordPreScreenVerdict (head matches) `shouldBe` Just "malicious"
+
+    -- WarnOnly: malicious prompt passes through (hits model → 503 since no real model)
+    with (makeApp
+            testConfig { cfgPreScreener = Just preScreenCfg { pscMode = PS.WarnOnly } }
+            preScreenConnWarn mgr Nothing
+            (Just alwaysMalicious)) $ do
+
+      it "returns 503 (not 403) in WarnOnly mode even when prompt is malicious" $
+        request methodPost "/complete"
+          [("Content-Type", "application/json")]
+          "{\"prompt\":\"hello\"}"
+          `shouldRespondWith` 503
+
+    -- Benign prompt: passes pre-screen and proceeds normally
+    with (makeApp
+            testConfig { cfgPreScreener = Just preScreenCfg }
+            preScreenConn mgr Nothing
+            (Just alwaysBenign)) $ do
+
+      it "returns 503 (not 403) when pre-screener marks prompt benign" $
         request methodPost "/complete"
           [("Content-Type", "application/json")]
           "{\"prompt\":\"hello\"}"

@@ -13,6 +13,7 @@ library
     Proxy.Config
     Proxy.Filter
     Proxy.HealthCheck
+    Proxy.PreScreen
     Proxy.Sandbox
     Proxy.Screen
     Proxy.Server
@@ -66,6 +67,7 @@ test-suite guardian-proxy-test
     ClassifierSpec
     FilterSpec
     HealthCheckSpec
+    PreScreenSpec
     ScreenSpec
     ServerSpec
     ToolsSpec

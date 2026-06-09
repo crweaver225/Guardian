@@ -1,22 +1,30 @@
 models/
-core-ffi/build/
-core-ffi/install/
 logs/
 .guardian_pids
 .env
-proxy/.stack-work/
-inference-server/.stack-work/
-tool-executor/.stack-work/
-benchmark/.stack-work/
-guardian-ui/.stack-work/
 *.db
 *.tix
 .vscode/
 mock-inference.py
 
+# C++ build artifacts
+core-ffi/build/
+core-ffi/install/
+core-onnx/build/
+core-onnx/install/
+
+# Haskell / Stack
+proxy/.stack-work/
+inference-server/.stack-work/
+promptguard-server/.stack-work/
+tool-executor/.stack-work/
+benchmark/.stack-work/
+guardian-ui/.stack-work/
+
 # Python
 __pycache__/
 *.pyc
+*.pyo
 .pytest_cache/
 
 # Generated benchmark output
