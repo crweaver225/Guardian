@@ -30,6 +30,13 @@ pre_screener:
   mode: "hard_block"
   threshold: 0.5
 
+# CodeGuard — static analysis of generated code blocks (Gate 4).
+# Runs on every non-streaming response. No external service required.
+# mode: hard_block (default) — responses containing dangerous code return 403
+# mode: warn_only            — dangerous code is logged but response is returned
+code_guard:
+  mode: "hard_block"
+
 # Legacy ML classifier — disabled; uncomment to re-enable alongside pre_screener
 # classifier:
 #   path: "classifier.json"

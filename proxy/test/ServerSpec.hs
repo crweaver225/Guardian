@@ -40,6 +40,7 @@ testConfig = Config
   , cfgHealthIntervalMs = 60000
   , cfgScreener         = Nothing
   , cfgPreScreener      = Nothing
+  , cfgCodeGuard        = Nothing
   }
 
 filteredConfig :: Config

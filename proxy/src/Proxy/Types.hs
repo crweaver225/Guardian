@@ -110,6 +110,7 @@ data AuditRecord = AuditRecord
   , recordFilterRuleId     :: Maybe Text
   , recordScreeningResult  :: Maybe Text
   , recordPreScreenVerdict :: Maybe Text
+  , recordCodeGuardResult  :: Maybe Text
   } deriving (Show, Eq, Generic)
 
 instance ToJSON AuditRecord where

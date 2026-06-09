@@ -10,6 +10,7 @@ library
     Proxy.Agent
     Proxy.Audit
     Proxy.Classifier
+    Proxy.CodeGuard
     Proxy.Config
     Proxy.Filter
     Proxy.HealthCheck
@@ -65,6 +66,7 @@ test-suite guardian-proxy-test
     AgentSpec
     AuditSpec
     ClassifierSpec
+    CodeGuardSpec
     FilterSpec
     HealthCheckSpec
     PreScreenSpec

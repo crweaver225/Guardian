@@ -25,6 +25,7 @@ record rid ts =
     , recordFilterRuleId     = Nothing
     , recordScreeningResult  = Nothing
     , recordPreScreenVerdict = Nothing
+    , recordCodeGuardResult  = Nothing
     }
 
 spec :: Spec
@@ -124,6 +125,22 @@ spec = describe "Proxy.Audit" $ do
       insertAuditRecord conn (record "id-1" "2025-01-01T00:00:00Z")
       rows <- queryAuditRecords conn 10
       recordPreScreenVerdict (head rows) `shouldBe` Nothing
+      close conn
+
+    it "stores code_guard_result when present" $ do
+      conn <- initDb ":memory:"
+      let r = (record "id-1" "2025-01-01T00:00:00Z")
+                { recordCodeGuardResult = Just "block: eval() usage" }
+      insertAuditRecord conn r
+      rows <- queryAuditRecords conn 10
+      recordCodeGuardResult (head rows) `shouldBe` Just "block: eval() usage"
+      close conn
+
+    it "stores NULL for code_guard_result when not set" $ do
+      conn <- initDb ":memory:"
+      insertAuditRecord conn (record "id-1" "2025-01-01T00:00:00Z")
+      rows <- queryAuditRecords conn 10
+      recordCodeGuardResult (head rows) `shouldBe` Nothing
       close conn
 
   describe "queryAuditRecords" $ do

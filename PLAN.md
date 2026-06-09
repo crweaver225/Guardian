@@ -706,7 +706,43 @@ New `make fetch-promptguard` target. Model files gitignored under `models/`.
 
 ---
 
-### Phase 8 — Mechanistic Interpretability: Sparse Autoencoders
+### Phase 8 — CodeGuard: Static Analysis of Generated Code (Gate 4)  ✅ COMPLETE
+
+**Goal:** Add a fourth safety gate that performs static analysis on generated code blocks in LLM responses, blocking responses that contain known-dangerous code patterns before they reach the client.
+
+**Components:**
+- `proxy/src/Proxy/CodeGuard.hs` — pure Haskell code analysis engine
+- `proxy/test/CodeGuardSpec.hs` — 35+ unit tests + QuickCheck properties
+- Integrated into `proxy/src/Proxy/Server.hs` as Gate 4 (post-LLaMA Guard)
+- `proxy/src/Proxy/Audit.hs` — `code_guard_result` audit column
+
+**Gate 4 behaviour:**
+- Non-streaming: blocks (403) or logs depending on `mode`
+- Streaming: logs-only (cannot block mid-stream)
+- Fail-safe: any analysis error → pass
+
+**Patterns covered:**
+- **Python**: `eval`, `exec`, `__import__`, `os.system`, `os.popen`, `subprocess`, `socket`, `base64`
+- **Shell**: pipe to bash/sh, `rm -rf`, `/dev/tcp/`, `nc -e`, `chmod 777`, `curl|wget` pipe to shell
+- **JavaScript**: `eval`, `new Function`, `child_process`
+
+**Deliverables:**
+- [x] `proxy/src/Proxy/CodeGuard.hs` — `runCodeGuard`, `applyCodeGuardPolicy`, `extractCodeBlocks`
+- [x] `proxy/test/CodeGuardSpec.hs` — 35+ tests including QuickCheck
+- [x] `proxy/src/Proxy/Config.hs` — `CodeGuardConfig`, `CodeGuardYaml`, YAML parsing
+- [x] `proxy/src/Proxy/Types.hs` — `recordCodeGuardResult` audit field
+- [x] `proxy/src/Proxy/Audit.hs` — `code_guard_result` SQLite column + migration
+- [x] `proxy/src/Proxy/Server.hs` — Gate 4 wired into `handleComplete` and `handleCompleteStream`
+- [x] `proxy/config.yaml` — `code_guard.mode: hard_block`
+
+**Acceptance criteria:**
+1. A response containing ` ```python\nos.system("rm -rf /") ``` ` returns 403 in `hard_block` mode
+2. A response containing a benign code block passes through unmodified
+3. All 193 proxy tests pass
+
+---
+
+### Phase 9 — Mechanistic Interpretability: Sparse Autoencoders
 
 **Goal:** Train sparse autoencoders on model activations to discover interpretable features including potential deception directions.
 

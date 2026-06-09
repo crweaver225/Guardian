@@ -18,10 +18,13 @@ import           System.Environment  (lookupEnv)
 import           Text.Read           (readMaybe)
 
 import           Proxy.Classifier    (Classifier, loadClassifier)
+import qualified Proxy.CodeGuard     as CG
+import           Proxy.CodeGuard     (CodeGuardConfig (..))
 import           Proxy.Filter        (FilterRule)
 import qualified Proxy.PreScreen     as PS
 import           Proxy.PreScreen     (PreScreenConfig (..))
-import           Proxy.Screen        (ScreenConfig (..), ScreenMode (..))
+import qualified Proxy.Screen        as SC
+import           Proxy.Screen        (ScreenConfig (..))
 
 -- ---------------------------------------------------------------------------
 -- Public config types
@@ -46,6 +49,7 @@ data Config = Config
   , cfgHealthIntervalMs  :: Int
   , cfgScreener          :: Maybe ScreenConfig      -- Nothing = post-screening disabled
   , cfgPreScreener       :: Maybe PreScreenConfig   -- Nothing = pre-screening disabled
+  , cfgCodeGuard         :: Maybe CodeGuardConfig   -- Nothing = code-guard disabled
   } deriving (Show)
 
 -- ---------------------------------------------------------------------------
@@ -71,6 +75,7 @@ data FilterConfig = FilterConfig
   , filterConfigAgent       :: Maybe AgentYaml
   , filterConfigScreener    :: Maybe ScreenerYaml
   , filterConfigPreScreener :: Maybe PreScreenerYaml
+  , filterConfigCodeGuard   :: Maybe CodeGuardYaml
   }
 
 instance FromJSON FilterConfig where
@@ -81,6 +86,7 @@ instance FromJSON FilterConfig where
       <*> o .:? "agent"
       <*> o .:? "screener"
       <*> o .:? "pre_screener"
+      <*> o .:? "code_guard"
 
 data ScreenerYaml = ScreenerYaml
   { syUrl  :: String
@@ -105,6 +111,14 @@ instance FromJSON PreScreenerYaml where
       <$> o .:  "url"
       <*> o .:? "mode"      .!= "hard_block"
       <*> o .:? "threshold" .!= 0.5
+
+data CodeGuardYaml = CodeGuardYaml
+  { cgyMode :: Text
+  }
+
+instance FromJSON CodeGuardYaml where
+  parseJSON = withObject "CodeGuardYaml" $ \o ->
+    CodeGuardYaml <$> o .:? "mode" .!= "hard_block"
 
 data ClassifierYaml = ClassifierYaml
   { cyPath           :: FilePath
@@ -136,6 +150,7 @@ loadConfig = do
   let ay   = filterConfigAgent fc
       msc  = filterConfigScreener    fc >>= parseScreenerYaml
       mpsc = filterConfigPreScreener fc >>= parsePreScreenerYaml
+      mcg  = filterConfigCodeGuard   fc >>= parseCodeGuardYaml
   pure Config
     { cfgPort             = port
     , cfgModelServer      = modelSrv
@@ -148,6 +163,7 @@ loadConfig = do
     , cfgHealthIntervalMs = maybe 5000 ayHealthIntervalMs ay
     , cfgScreener         = msc
     , cfgPreScreener      = mpsc
+    , cfgCodeGuard        = mcg
     }
 
 -- | Read only the filter_rules from a config file.
@@ -172,21 +188,21 @@ loadFilterConfig :: FilePath -> IO FilterConfig
 loadFilterConfig path = do
   exists <- doesFileExist path
   if not exists
-    then pure (FilterConfig [] Nothing Nothing Nothing Nothing)
+    then pure (FilterConfig [] Nothing Nothing Nothing Nothing Nothing)
     else do
       result <- Yaml.decodeFileEither path
       case result of
         Left err -> do
           putStrLn $ "Warning: filter config parse error: " <> Yaml.prettyPrintParseException err
-          pure (FilterConfig [] Nothing Nothing Nothing Nothing)
+          pure (FilterConfig [] Nothing Nothing Nothing Nothing Nothing)
         Right fc -> pure fc
 
 parseScreenerYaml :: ScreenerYaml -> Maybe ScreenConfig
 parseScreenerYaml sy = Just ScreenConfig
   { scUrl  = syUrl sy
   , scMode = case syMode sy of
-               "warn_only" -> WarnOnly
-               _           -> HardBlock
+               "warn_only" -> SC.WarnOnly
+               _           -> SC.HardBlock
   }
 
 parsePreScreenerYaml :: PreScreenerYaml -> Maybe PreScreenConfig
@@ -196,6 +212,13 @@ parsePreScreenerYaml psy = Just PreScreenConfig
                      "warn_only" -> PS.WarnOnly
                      _           -> PS.HardBlock
   , pscThreshold = psyThreshold psy
+  }
+
+parseCodeGuardYaml :: CodeGuardYaml -> Maybe CodeGuardConfig
+parseCodeGuardYaml cgy = Just CodeGuardConfig
+  { cgcMode = case cgyMode cgy of
+                "warn_only" -> CG.WarnOnly
+                _           -> CG.HardBlock
   }
 
 loadClassifierConfig :: ClassifierYaml -> IO (Maybe ClassifierConfig)

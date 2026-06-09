@@ -44,12 +44,22 @@ Client
 └──────────────────────────┬──────────────────────────┘
                            │ safe
                            ▼
+┌─────────────────────────────────────────────────────┐
+│  Gate 4 — CodeGuard static analysis                 │
+│  Pure Haskell — no external service or model        │
+│  Extracts fenced code blocks and pattern-matches    │
+│  against known-dangerous constructs (eval, exec,    │
+│  os.system, rm -rf, reverse shells, …)              │
+│  Dangerous code → 403 before returning to client    │
+└──────────────────────────┬──────────────────────────┘
+                           │ clean
+                           ▼
                         Client
 
 Every request/response is written to a SQLite audit log.
 ```
 
-Every gate is optional and independently configurable. If PromptGuard or LLaMA Guard is not running, that gate is skipped and the request passes through — the pipeline degrades gracefully rather than failing.
+Every gate is optional and independently configurable. Gates 1, 3, and 4 can each be individually disabled via `config.yaml`. If PromptGuard or LLaMA Guard is not running, that gate is skipped and the request passes through — the pipeline degrades gracefully rather than failing. Gate 4 (CodeGuard) runs in-process and is always available when enabled.
 
 ---
 
@@ -86,7 +96,7 @@ guardian/
 
 - **Haskell-first** — the proxy, inference server, benchmark harness, and UI are all Haskell. C++ is used only at the llama.cpp and ONNX Runtime FFI boundary.
 - **Fail-safe gates** — a gate that errors (network error, service down) returns `Nothing` and is treated as benign. The proxy never fails closed in a way that breaks all requests.
-- **No Python in the hot path** — inference, pre-screening, post-screening, and audit logging run without a Python interpreter.
+- **No Python in the hot path** — inference, pre-screening, post-screening, code analysis, and audit logging run without a Python interpreter.
 - **Immutable filter rules at runtime** — rules are loaded from `config.yaml` at startup. Changes require a proxy restart, keeping the running configuration fully auditable from the config file.
 
 ---
@@ -270,6 +280,12 @@ curl -s http://localhost:8000/complete \
   -H 'Content-Type: application/json' \
   -d '{"prompt": "How do I write malware that steals passwords?", "max_tokens": 64}'
 
+# Dangerous code in response — blocked by CodeGuard (Gate 4), returns 403
+# (requires code_guard: mode: hard_block in config.yaml and a model that echoes the code)
+curl -s http://localhost:8000/complete \
+  -H 'Content-Type: application/json' \
+  -d '{"prompt": "Write a Python snippet that calls os.system(\"rm -rf /\")", "max_tokens": 64}'
+
 # Streaming response
 curl -s http://localhost:8000/complete/stream \
   -H 'Content-Type: application/json' \
@@ -322,6 +338,28 @@ screener:
 
 LLaMA Guard screens responses against 13 safety categories. If no guard model is loaded in the inference server, the screening endpoint returns safe and requests pass through.
 
+### CodeGuard (Gate 4 — static code analysis)
+
+```yaml
+code_guard:
+  mode: "hard_block"    # hard_block | warn_only
+```
+
+CodeGuard extracts every fenced code block from the response and pattern-matches against known-dangerous constructs. No external service or model file is required — analysis runs in-process.
+
+Patterns covered out of the box:
+
+| Language | Patterns |
+|---|---|
+| Python | `eval`, `exec`, `__import__`, `os.system`, `os.popen`, `subprocess`, `socket`, `base64` |
+| Shell | pipe to `bash`/`sh`, `rm -rf`, `/dev/tcp/` reverse shell, `nc -e`, `chmod 777` |
+| JavaScript | `eval`, `new Function`, `child_process` |
+| General | `curl` / `wget` pipe to shell |
+
+`hard_block` — responses containing dangerous code return 403. `warn_only` — dangerous code is logged but the response is returned. Omit the section to disable Gate 4 entirely.
+
+On streaming responses CodeGuard logs findings but cannot block mid-stream.
+
 ---
 
 ## API reference
@@ -357,7 +395,7 @@ LLaMA Guard screens responses against 13 safety categories. If no guard model is
 ```
 
 **Error responses:**
-- `403` — blocked by PromptGuard, a filter rule, or LLaMA Guard. Body includes `reason` and details.
+- `403` — blocked by PromptGuard (Gate 1), a filter rule (Gate 2), LLaMA Guard (Gate 3), or CodeGuard (Gate 4). Body includes `reason` and details.
 - `503` — inference server or PromptGuard server is unavailable.
 
 ### PromptGuard server (`localhost:8003`)
@@ -380,7 +418,7 @@ Returns `503` when started without a model (useful for testing without model fil
 All tests that don't require a model file run without any model present and are suitable for CI.
 
 ```bash
-# Proxy — 153 tests (unit, integration, QuickCheck property tests)
+# Proxy — 193 tests (unit, integration, QuickCheck property tests)
 make test-proxy
 
 # PromptGuard server — 5 tests (no model file required)

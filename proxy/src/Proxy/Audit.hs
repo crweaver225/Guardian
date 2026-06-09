@@ -40,6 +40,7 @@ initDb path = do
     \, filter_rule_id      TEXT                \
     \, screening_result    TEXT                \
     \, pre_screen_verdict  TEXT                \
+    \, code_guard_result   TEXT                \
     \)"
   execute_ conn
     "CREATE TABLE IF NOT EXISTS agent_runs \
@@ -57,6 +58,7 @@ initDb path = do
   addColumn conn "audit_log" "filter_rule_id TEXT"
   addColumn conn "audit_log" "screening_result TEXT"
   addColumn conn "audit_log" "pre_screen_verdict TEXT"
+  addColumn conn "audit_log" "code_guard_result TEXT"
   pure conn
 
 addColumn :: Connection -> Query -> Query -> IO ()
@@ -74,25 +76,28 @@ instance FromRow AuditRecord where
       <$> field <*> field <*> field <*> field
       <*> field <*> field <*> field <*> field
       <*> field <*> field <*> field <*> field
+      <*> field
 
 insertAuditRecord :: Connection -> AuditRecord -> IO ()
 insertAuditRecord conn r =
   execute conn
     "INSERT INTO audit_log \
     \(id, timestamp, prompt, model, max_tokens, temperature, response, latency_ms, \
-    \filter_verdict, filter_rule_id, screening_result, pre_screen_verdict) \
-    \VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    \filter_verdict, filter_rule_id, screening_result, pre_screen_verdict, code_guard_result) \
+    \VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     ( ( recordId r, recordTimestamp r, recordPrompt r, recordModel r
       , recordMaxTokens r, recordTemperature r, recordResponse r
       , recordLatencyMs r, recordFilterVerdict r, recordFilterRuleId r
-      ) :. (recordScreeningResult r, recordPreScreenVerdict r)
+      ) :. ( recordScreeningResult r, recordPreScreenVerdict r
+           , recordCodeGuardResult r )
     )
 
 queryAuditRecords :: Connection -> Int -> IO [AuditRecord]
 queryAuditRecords conn limit =
   query conn
     "SELECT id, timestamp, prompt, model, max_tokens, temperature, response, \
-    \latency_ms, filter_verdict, filter_rule_id, screening_result, pre_screen_verdict \
+    \latency_ms, filter_verdict, filter_rule_id, screening_result, pre_screen_verdict, \
+    \code_guard_result \
     \FROM audit_log ORDER BY timestamp DESC LIMIT ?"
     (Only limit)
 
