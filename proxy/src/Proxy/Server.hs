@@ -11,7 +11,8 @@ import           Control.Monad.IO.Class     (liftIO)
 import           Data.Aeson                 (eitherDecode, encode, object, toJSON, (.=))
 import qualified Data.ByteString            as BS
 import qualified Data.ByteString.Lazy.Char8 as LBS
-import           Data.IORef                 (modifyIORef', newIORef, readIORef)
+import           Data.IORef                 (IORef, modifyIORef', newIORef, readIORef, writeIORef)
+import           Data.Maybe                 (fromMaybe)
 import           Data.Text                  (Text)
 import qualified Data.Text                  as T
 import           Data.Time                  (UTCTime, defaultTimeLocale, diffUTCTime,
@@ -94,7 +95,7 @@ proxyServer
   -> Server ProxyAPI
 proxyServer cfg conn mgr mScreener mPreScreener inferStatus toolStatus
   =    handleComplete       cfg conn mgr mScreener mPreScreener inferStatus
-  :<|> handleCompleteStream cfg conn mgr           mPreScreener inferStatus
+  :<|> handleCompleteStream cfg conn mgr mScreener mPreScreener inferStatus
   :<|> handleAgent          cfg conn mgr                        inferStatus toolStatus
   :<|> handleHealth
   :<|> handleAudit conn
@@ -220,9 +221,9 @@ handleComplete cfg conn mgr mScreener mPreScreener inferStatus req = do
                       _ -> pure resp
 
 handleCompleteStream
-  :: Config -> Connection -> Manager -> Maybe PreScreener
+  :: Config -> Connection -> Manager -> Maybe Screener -> Maybe PreScreener
   -> TVar HealthStatus -> ModelRequest -> Handler (SourceT IO StreamToken)
-handleCompleteStream cfg conn mgr mPreScreener inferStatus req = do
+handleCompleteStream cfg conn mgr mScreener mPreScreener inferStatus req = do
   status <- liftIO $ readTVarIO inferStatus
   case status of
     Degraded -> throwError err503 { errBody = "Inference server unavailable" }
@@ -269,20 +270,17 @@ handleCompleteStream cfg conn mgr mPreScreener inferStatus req = do
                   liftIO $ writeAudit conn entryId startTime req Nothing (Just filterResult) Nothing mPreScreen Nothing
                   throwError err503 { errBody = "Model server unreachable" }
                 Right resp -> do
-                  chan   <- liftIO newChan
-                  accRef <- liftIO $ newIORef mempty
+                  chan     <- liftIO newChan
+                  stateRef <- liftIO $ newIORef initStreamState
                   liftIO $ void $ forkIO $
-                    drainNDJSONWith (responseBody resp) (\token -> do
-                      unless (tokenDone token) $
-                        modifyIORef' accRef (<> tokenContent token)
-                      writeChan chan (Just token))
+                    drainStreamWithGates stateRef chan (responseBody resp) cfg mScreener (prompt req)
                     `finally` do
                       writeChan chan Nothing
                       responseClose resp
-                      fullText <- readIORef accRef
-                      -- CodeGuard runs for audit even on streaming (can't block, headers sent).
-                      let cgr = runCodeGuard fullText
-                      writeAudit conn entryId startTime req (Just fullText) (Just filterResult) Nothing mPreScreen (Just cgr)
+                      st <- readIORef stateRef
+                      let cgr = fromMaybe (runCodeGuard (ssFullBuf st)) (ssCgResult st)
+                      writeAudit conn entryId startTime req (Just (ssFullBuf st)) (Just filterResult)
+                                 (ssScreenResult st) mPreScreen (Just cgr)
                   return (chanSource chan)
 
 handleAgent
@@ -312,26 +310,141 @@ handleAgent cfg conn mgr inferStatus toolStatus req = do
             pure resp
 
 -- ---------------------------------------------------------------------------
--- HTTP / streaming helpers
+-- Streaming state machine (Phase 9)
 -- ---------------------------------------------------------------------------
 
-drainNDJSONWith :: IO BS.ByteString -> (StreamToken -> IO ()) -> IO ()
-drainNDJSONWith reader onToken = go BS.empty
+-- | Accumulator threaded through the streaming token loop.
+data StreamState = StreamState
+  { ssFullBuf    :: !Text              -- all text received from upstream
+  , ssLineBuf    :: !Text              -- partial current line (since last \n)
+  , ssInBlock    :: !Bool              -- inside a ``` fence
+  , ssBlockLang  :: !Text              -- language tag of the open block
+  , ssBlockText  :: !Text              -- lines accumulated inside current block
+  , ssTerminated :: !Bool              -- True once a gate fires mid-stream
+  , ssScreenResult :: Maybe ScreeningResult  -- set when LLaMA Guard runs
+  , ssCgResult   :: Maybe CodeGuardResult    -- set when CodeGuard fires mid-stream
+  }
+
+initStreamState :: StreamState
+initStreamState = StreamState mempty mempty False mempty mempty False Nothing Nothing
+
+-- | Detect an opening code fence; returns the language tag.
+detectFenceOpen :: Text -> Maybe Text
+detectFenceOpen l =
+  let s = T.strip l
+  in if T.isPrefixOf "```" s && s /= "```" && not (T.isPrefixOf "````" s)
+     then Just (T.strip (T.drop 3 s))
+     else Nothing
+
+detectFenceClose :: Text -> Bool
+detectFenceClose l = T.strip l == "```"
+
+-- | Process one complete line (no trailing newline) against code-block state.
+-- When a closing fence is detected, CodeGuard runs on the accumulated block.
+-- Returns updated state and optionally an error token to inject.
+processLine :: Config -> Text -> StreamState -> (StreamState, Maybe StreamToken)
+processLine cfg line st
+  | ssTerminated st = (st, Nothing)
+  | not (ssInBlock st) =
+      case detectFenceOpen line of
+        Just lang -> (st { ssInBlock = True, ssBlockLang = lang, ssBlockText = mempty }, Nothing)
+        Nothing   -> (st, Nothing)
+  | detectFenceClose line =
+      let fullBlock = "```" <> ssBlockLang st <> "\n" <> ssBlockText st <> "```\n"
+          cgResult  = runCodeGuard fullBlock
+          verdict   = case cfgCodeGuard cfg of
+            Just cgc -> applyCodeGuardPolicy (cgcMode cgc) cgResult
+            Nothing  -> Pass
+          st'       = st { ssInBlock = False, ssBlockLang = mempty, ssBlockText = mempty }
+      in case verdict of
+           Block ->
+             let errTok = StreamToken mempty True (Just "blocked_by_codeguard")
+             in (st' { ssTerminated = True, ssCgResult = Just cgResult }, Just errTok)
+           _ -> (st', Nothing)
+  | otherwise =
+      (st { ssBlockText = ssBlockText st <> line <> "\n" }, Nothing)
+
+-- | Feed new text into the state, processing all complete lines.
+feedText :: Config -> Text -> StreamState -> (StreamState, Maybe StreamToken)
+feedText cfg newText st0 =
+  let st1 = st0 { ssFullBuf = ssFullBuf st0 <> newText
+                , ssLineBuf = ssLineBuf st0 <> newText }
+  in processLines cfg st1
+
+processLines :: Config -> StreamState -> (StreamState, Maybe StreamToken)
+processLines cfg st =
+  case T.breakOn "\n" (ssLineBuf st) of
+    (_, rest) | T.null rest -> (st, Nothing)
+    (line, remaining) ->
+      let st' = st { ssLineBuf = T.drop 1 remaining }
+          (st'', mErr) = processLine cfg line st'
+      in case mErr of
+           Just err -> (st'', Just err)
+           Nothing  -> processLines cfg st''
+
+-- | Drain NDJSON from an upstream HTTP response, running streaming safety
+-- gates: CodeGuard checks each code block as it closes; LLaMA Guard runs at
+-- end-of-stream. Error tokens are injected when a gate fires.
+drainStreamWithGates
+  :: IORef StreamState
+  -> Chan (Maybe StreamToken)
+  -> IO BS.ByteString
+  -> Config
+  -> Maybe Screener
+  -> Text          -- original prompt (for LLaMA Guard)
+  -> IO ()
+drainStreamWithGates stRef chan reader cfg mScreener promptText = go BS.empty
   where
     go buf = do
-      chunk <- reader
-      if BS.null chunk
+      st <- readIORef stRef
+      if ssTerminated st
         then return ()
-        else processChunk (buf <> chunk)
+        else do
+          chunk <- reader
+          if BS.null chunk
+            then return ()
+            else processChunk (buf <> chunk)
+
     processChunk bs =
       case BS.break (== 10) bs of
         (line, rest)
           | BS.null rest -> go line
           | otherwise    -> do
               case eitherDecode (LBS.fromStrict line) of
-                Right token -> onToken token
+                Right token -> handleToken token
                 Left _      -> return ()
-              processChunk (BS.drop 1 rest)
+              st <- readIORef stRef
+              unless (ssTerminated st) $
+                processChunk (BS.drop 1 rest)
+
+    handleToken token = do
+      st <- readIORef stRef
+      unless (ssTerminated st) $
+        if tokenDone token
+          then do
+            -- End of stream: Gate 3 — LLaMA Guard on the full accumulated text.
+            let fullText = ssFullBuf st
+            mScreen <- runScreener mScreener promptText fullText
+            let screenVerdict = case (mScreen, cfgScreener cfg) of
+                  (Just sr, Just sc) -> applyScreeningPolicy (scMode sc) sr
+                  _                  -> Pass
+            case screenVerdict of
+              Block -> do
+                modifyIORef' stRef (\s -> s { ssTerminated  = True
+                                            , ssScreenResult = mScreen })
+                writeChan chan (Just (StreamToken mempty True (Just "blocked_by_screener")))
+              _ -> do
+                case mScreen of
+                  Just sr -> modifyIORef' stRef (\s -> s { ssScreenResult = Just sr })
+                  Nothing -> return ()
+                writeChan chan (Just token)
+          else do
+            -- Non-done token: Gate 4 — CodeGuard at code block boundaries.
+            let (newSt, mErr) = feedText cfg (tokenContent token) st
+            writeIORef stRef newSt
+            case mErr of
+              Just errTok -> writeChan chan (Just errTok)
+              Nothing     -> writeChan chan (Just token)
 
 chanSource :: Chan (Maybe StreamToken) -> SourceT IO StreamToken
 chanSource chan = SourceT $ \k -> k (step chan)

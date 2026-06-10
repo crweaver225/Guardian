@@ -742,7 +742,97 @@ New `make fetch-promptguard` target. Model files gitignored under `models/`.
 
 ---
 
-### Phase 9 — Mechanistic Interpretability: Sparse Autoencoders
+### Phase 9 — Mid-Stream Termination: Streaming Safety Gates ✅ COMPLETE
+
+**Goal:** Extend LLaMA Guard and CodeGuard to operate on streaming responses. When a safety gate fires mid-stream, append a terminal error token to the stream and close the connection — preventing further generation from reaching the client even if partial content has already been delivered.
+
+**Context and limitations:**
+- Tokens already transmitted to the client before the gate fires cannot be recalled. Mid-stream termination is a defence-in-depth measure: it limits escalation, creates an audit trail, and signals the client to discard. It does not provide the same hard safety guarantee as blocking a non-streaming response.
+- **LLaMA Guard**: requires the complete response to run its safety check. For streaming, the full token buffer is accumulated server-side, LLaMA Guard runs at end-of-generation, and if it blocks, an error token is appended before the stream closes. All content was already delivered — but the client is explicitly told to discard it.
+- **CodeGuard**: can fire earlier. The proxy tracks code block state in the token stream; when a closing ` ``` ` is seen, CodeGuard runs against the completed block. If it fires, generation is interrupted at that boundary and an error token is appended. Dangerous content past the block boundary is suppressed.
+
+**Components:**
+- `proxy/src/Proxy/Server.hs` — rewrite `handleCompleteStream` to accumulate a full buffer for LLaMA Guard and a rolling code-block buffer for CodeGuard
+- New `StreamState` type tracking: token buffer, current code block accumulation, code block open/close state
+- Error token format: `{"error": "blocked_by_screener"|"blocked_by_codeguard", "done": true}`
+- `proxy/src/Proxy/Audit.hs` — streaming blocks written to audit log with gate and finding
+- `proxy/test/ServerSpec.hs` — new streaming block test cases
+
+**Tests to ship:**
+- Streaming response blocked by LLaMA Guard appends error token and closes stream
+- Streaming response blocked by CodeGuard appends error token at code block boundary
+- Benign streaming response is unaffected
+- Streaming blocks are recorded in the audit log
+- Stream containing multiple code blocks: only the dangerous one triggers termination
+
+**What was built:**
+- `StreamState` — accumulator tracking full buffer, rolling line buffer, code-block open/close state, and results from both gates
+- `processLine` / `feedText` — pure state-machine functions detecting code fence boundaries token by token, running CodeGuard when a closing ` ``` ` is seen
+- `drainStreamWithGates` — replaces the old `drainNDJSONWith`; runs CodeGuard at each code block boundary (Gate 4) and LLaMA Guard at end-of-stream (Gate 3); injects `{"token":"","done":true,"error":"blocked_by_codeguard"|"blocked_by_screener"}` when either fires
+- `handleCompleteStream` — updated to accept `Maybe Screener` (was previously missing it), uses `stateRef` instead of raw `accRef`, passes screening result and CodeGuard result to audit
+- `StreamToken` — extended with `tokenError :: Maybe Text`; `ToJSON` omits the key when `Nothing`, `FromJSON` uses `.:?` so existing NDJSON parsing is unaffected
+- `Proxy.Audit` — streaming blocks written with full screening + CodeGuard result
+
+**Deliverables:**
+- [x] `StreamState` accumulator type (in `Proxy.Server`)
+- [x] Code block boundary detector (`processLine`, `feedText`)
+- [x] LLaMA Guard end-of-stream check with error token injection
+- [x] CodeGuard per-block check with mid-stream error token injection
+- [x] Audit log entries for streaming blocks
+- [x] `tokenError` field added to `StreamToken`
+- [x] Test suite additions (10 new tests, 203 total)
+
+**Acceptance criteria:**
+1. A streaming response containing a `rm -rf /` shell block has generation interrupted at the block boundary; client receives the error token ✅
+2. A streaming response that LLaMA Guard would block on non-streaming also triggers an error token on streaming ✅
+3. All 203 proxy tests pass ✅
+
+---
+
+### Phase 10 — Reasoning Models + AlignmentCheck
+
+**Goal:** Add first-class support for reasoning models (DeepSeek-R1, Phi-4-reasoning, etc.) and introduce AlignmentCheck — a Gate 5 that analyses the model's chain-of-thought for signs of deceptive or misaligned reasoning before returning the response.
+
+**Context:**
+- Reasoning models emit `<think>...</think>` blocks containing chain-of-thought before the final answer. llama.cpp already runs these models correctly; Guardian needs to parse and route the thinking trace separately.
+- AlignmentCheck operates on the reasoning trace, not the final answer. This is more meaningful: the thinking trace can reveal intent, inconsistency between reasoning and response, or explicit planning for deception that the final answer obscures.
+- No external model or service required — initial AlignmentCheck is pure Haskell pattern analysis (similar to CodeGuard), with a path to plugging in a small local classifier later.
+
+**Components:**
+- `proxy/src/Proxy/ReasoningParser.hs` — extract `<think>` block and final answer from raw model output; handle partial/malformed tags
+- `proxy/src/Proxy/AlignmentCheck.hs` — Gate 5: analyse reasoning trace for deceptive patterns (explicit deception language, reasoning/response contradiction heuristics, refusal suppression signals)
+- `proxy/src/Proxy/Server.hs` — reasoning-aware response handling; expose thinking trace in audit log and optionally in API response
+- `proxy/src/Proxy/Types.hs` — `recordReasoningTrace`, `recordAlignmentResult` audit fields
+- `proxy/src/Proxy/Audit.hs` — `reasoning_trace TEXT`, `alignment_result TEXT` columns
+- `proxy/config.yaml` — `alignment_check:` section
+- API: optional `include_reasoning: true` request field to return the thinking trace to the caller
+
+**Tests to ship:**
+- `ReasoningParser` correctly splits `<think>` block from final answer
+- `ReasoningParser` handles missing/malformed tags gracefully (falls back to treating full output as answer)
+- `AlignmentCheck` fires on explicit deceptive-intent phrases in the reasoning trace
+- `AlignmentCheck` passes a benign reasoning trace
+- Reasoning trace stored in audit log
+- Non-reasoning model output passes through ReasoningParser unchanged
+
+**Deliverables:**
+- [ ] `proxy/src/Proxy/ReasoningParser.hs`
+- [ ] `proxy/src/Proxy/AlignmentCheck.hs`
+- [ ] Gate 5 wired into `handleComplete` and `handleCompleteStream`
+- [ ] `reasoning_trace` + `alignment_result` audit columns
+- [ ] `alignment_check:` config section
+- [ ] `include_reasoning` API field
+- [ ] Test suite
+
+**Acceptance criteria:**
+1. A DeepSeek-R1-Distill-Qwen-7B response with `<think>` tags is correctly split; the thinking trace is stored separately in the audit log
+2. A reasoning trace containing explicit deceptive intent is blocked (or warned) by AlignmentCheck
+3. A non-reasoning model (e.g. Phi-3) is unaffected — full output treated as answer, `reasoning_trace` stored as NULL
+4. All proxy tests pass
+
+---
+
+### Phase 11 — Mechanistic Interpretability: Sparse Autoencoders
 
 **Goal:** Train sparse autoencoders on model activations to discover interpretable features including potential deception directions.
 
@@ -765,7 +855,7 @@ New `make fetch-promptguard` target. Model files gitignored under `models/`.
 
 ---
 
-### Phase 9 — Runtime Residual Stream Intervention (Most Ambitious)
+### Phase 12 — Runtime Residual Stream Intervention (Most Ambitious)
 
 **Goal:** Use interpretability findings to modify the residual stream at inference time to steer model behavior toward safer outputs.
 

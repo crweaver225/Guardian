@@ -66,16 +66,32 @@ spec = describe "Proxy.Types" $ do
 
   describe "StreamToken" $ do
     it "roundtrips a mid-stream token" $ do
-      let t = StreamToken "hello" False
+      let t = StreamToken "hello" False Nothing
       decode (encode t) `shouldBe` Just t
 
     it "roundtrips the done sentinel" $ do
-      let t = StreamToken "" True
+      let t = StreamToken "" True Nothing
       decode (encode t) `shouldBe` Just t
 
     it "uses 'token' and 'done' as JSON keys" $ do
-      case decode (encode (StreamToken "hi" False)) of
+      case decode (encode (StreamToken "hi" False Nothing)) of
         Just (Object m) -> do
           KM.lookup "token" m `shouldBe` Just (String "hi")
           KM.lookup "done"  m `shouldBe` Just (Bool False)
+        _ -> expectationFailure "expected JSON object"
+
+    it "roundtrips an error token" $ do
+      let t = StreamToken "" True (Just "blocked_by_codeguard")
+      decode (encode t) `shouldBe` Just t
+
+    it "error token JSON contains 'error' key" $ do
+      case decode (encode (StreamToken "" True (Just "blocked_by_screener"))) of
+        Just (Object m) -> do
+          KM.lookup "error" m `shouldBe` Just (String "blocked_by_screener")
+          KM.lookup "done"  m `shouldBe` Just (Bool True)
+        _ -> expectationFailure "expected JSON object"
+
+    it "omits 'error' key when tokenError is Nothing" $ do
+      case decode (encode (StreamToken "hi" False Nothing)) of
+        Just (Object m) -> KM.lookup "error" m `shouldBe` Nothing
         _ -> expectationFailure "expected JSON object"

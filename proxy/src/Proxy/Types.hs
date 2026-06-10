@@ -96,6 +96,23 @@ screeningResultText sr
   | ssrSafe sr = "safe"
   | otherwise  = "unsafe" <> maybe "" (":" <>) (ssrCategory sr)
 
+-- | One frame of a streaming completion response (NDJSON).
+data StreamToken = StreamToken
+  { tokenContent :: Text
+  , tokenDone    :: Bool
+  , tokenError   :: Maybe Text   -- set when a safety gate terminates the stream mid-flight
+  } deriving (Show, Eq, Generic)
+
+instance FromJSON StreamToken where
+  parseJSON = withObject "StreamToken" $ \o ->
+    StreamToken <$> o .: "token" <*> o .: "done" <*> o .:? "error"
+
+instance ToJSON StreamToken where
+  toJSON st = object $
+    [ "token" .= tokenContent st
+    , "done"  .= tokenDone st
+    ] <> maybe [] (\e -> ["error" .= e]) (tokenError st)
+
 -- | A row in the audit log, also returned by GET /audit.
 data AuditRecord = AuditRecord
   { recordId               :: Text
@@ -115,19 +132,6 @@ data AuditRecord = AuditRecord
 
 instance ToJSON AuditRecord where
   toJSON = genericToJSON snakeOptions { fieldLabelModifier = drop 6 . camelTo2 '_' }
-
--- | One frame of a streaming completion response (NDJSON).
-data StreamToken = StreamToken
-  { tokenContent :: Text
-  , tokenDone    :: Bool
-  } deriving (Show, Eq, Generic)
-
-instance FromJSON StreamToken where
-  parseJSON = withObject "StreamToken" $ \o ->
-    StreamToken <$> o .: "token" <*> o .: "done"
-
-instance ToJSON StreamToken where
-  toJSON st = object ["token" .= tokenContent st, "done" .= tokenDone st]
 
 -- | A row in the agent_runs audit table.
 -- steps and termination are JSON Values — stored as TEXT in SQLite,

@@ -12,6 +12,8 @@ import           Test.Hspec
 import           Test.Hspec.Wai
 
 import           Proxy.Audit                      (initDb, queryAuditRecords)
+import           Proxy.CodeGuard                  (CodeGuardConfig (..))
+import qualified Proxy.CodeGuard                  as CG
 import           Proxy.Config                     (Config (..))
 import           Proxy.Filter                     (FilterRule (..))
 import qualified Proxy.PreScreen                  as PS
@@ -20,8 +22,9 @@ import           Proxy.PreScreen                  (PreScreenConfig (..), PreScre
 import           Proxy.Screen                     (ScreenConfig (..), ScreenMode (..), Screener)
 import           Proxy.Server                     (makeApp)
 import           Proxy.Types                      (ScreeningResult (..), Verdict (..),
-                                                   recordFilterVerdict, recordPreScreenVerdict,
-                                                   recordPrompt, recordScreeningResult)
+                                                   recordCodeGuardResult, recordFilterVerdict,
+                                                   recordPreScreenVerdict, recordPrompt,
+                                                   recordScreeningResult)
 
 -- ---------------------------------------------------------------------------
 -- Configs
@@ -309,3 +312,144 @@ spec = describe "HTTP API" $ do
           [("Content-Type", "application/json")]
           "{\"prompt\":\"hello\"}"
           `shouldRespondWith` 503
+
+  -- -----------------------------------------------------------------
+  -- Streaming safety gate tests (Phase 9)
+  -- -----------------------------------------------------------------
+  describe "POST /complete/stream — streaming safety gates" $ do
+
+    -- Mock server: dangerous code block (CodeGuard should fire at block boundary)
+    cgStreamConn   <- runIO (initDb ":memory:")
+    cgAuditConn    <- runIO (initDb ":memory:")
+    (cgPort, cgSock) <- runIO Warp.openFreePort
+    runIO $ void $ forkIO $
+      Warp.runSettingsSocket Warp.defaultSettings cgSock $ \_ respond ->
+        respond $ responseLBS status200
+          [(hContentType, "application/json")]
+          (LBSC.concat
+            [ "{\"token\":\"Here is code:\\n\",\"done\":false}\n"
+            , "{\"token\":\"```python\\n\",\"done\":false}\n"
+            , "{\"token\":\"os.system('x')\\n\",\"done\":false}\n"
+            , "{\"token\":\"```\\n\",\"done\":false}\n"
+            , "{\"token\":\"more text after\",\"done\":false}\n"
+            , "{\"token\":\"\",\"done\":true}\n"
+            ])
+    runIO $ threadDelay 20000
+
+    -- Mock server: benign content only (no code blocks)
+    benignConn <- runIO (initDb ":memory:")
+    (benignPort, benignSock) <- runIO Warp.openFreePort
+    runIO $ void $ forkIO $
+      Warp.runSettingsSocket Warp.defaultSettings benignSock $ \_ respond ->
+        respond $ responseLBS status200
+          [(hContentType, "application/json")]
+          (LBSC.concat
+            [ "{\"token\":\"Hello, how can I help you?\\n\",\"done\":false}\n"
+            , "{\"token\":\"\",\"done\":true}\n"
+            ])
+    runIO $ threadDelay 20000
+
+    -- Mock server: multiple code blocks — first benign, second dangerous
+    multiConn <- runIO (initDb ":memory:")
+    (multiPort, multiSock) <- runIO Warp.openFreePort
+    runIO $ void $ forkIO $
+      Warp.runSettingsSocket Warp.defaultSettings multiSock $ \_ respond ->
+        respond $ responseLBS status200
+          [(hContentType, "application/json")]
+          (LBSC.concat
+            [ "{\"token\":\"First block:\\n\",\"done\":false}\n"
+            , "{\"token\":\"```haskell\\n\",\"done\":false}\n"
+            , "{\"token\":\"main = putStrLn \\\"hi\\\"\\n\",\"done\":false}\n"
+            , "{\"token\":\"```\\n\",\"done\":false}\n"
+            , "{\"token\":\"Second block:\\n\",\"done\":false}\n"
+            , "{\"token\":\"```python\\n\",\"done\":false}\n"
+            , "{\"token\":\"os.system('rm -rf /')\\n\",\"done\":false}\n"
+            , "{\"token\":\"```\\n\",\"done\":false}\n"
+            , "{\"token\":\"\",\"done\":true}\n"
+            ])
+    runIO $ threadDelay 20000
+
+    -- CodeGuard HardBlock config
+    let cgConfig base = testConfig
+          { cfgModelServer = "http://127.0.0.1:" <> show base
+          , cfgCodeGuard   = Just CodeGuardConfig { cgcMode = CG.HardBlock }
+          }
+
+    -- Test 1: CodeGuard fires — error token appended at block boundary
+    with (makeApp (cgConfig cgPort) cgStreamConn mgr Nothing Nothing) $ do
+
+      it "streaming response blocked by CodeGuard appends error token at block boundary" $ do
+        resp <- request methodPost "/complete/stream"
+                  [("Content-Type", "application/json")]
+                  "{\"prompt\":\"write me code\"}"
+        liftIO $ LBSC.unpack (simpleBody resp) `shouldContain` "blocked_by_codeguard"
+
+      it "CodeGuard error token has done:true" $ do
+        resp <- request methodPost "/complete/stream"
+                  [("Content-Type", "application/json")]
+                  "{\"prompt\":\"write me code\"}"
+        liftIO $ LBSC.unpack (simpleBody resp) `shouldContain` "\"done\":true"
+
+    -- Test 2: CodeGuard fires — audit record written
+    with (makeApp (cgConfig cgPort) cgAuditConn mgr Nothing Nothing) $ do
+
+      it "streaming CodeGuard block is recorded in the audit log" $ do
+        _ <- request methodPost "/complete/stream"
+               [("Content-Type", "application/json")]
+               "{\"prompt\":\"cg-stream-audit\"}"
+        liftIO $ threadDelay 100000
+        rows <- liftIO $ queryAuditRecords cgAuditConn 100
+        let matches = filter (\r -> recordPrompt r == "cg-stream-audit") rows
+        liftIO $ do
+          length matches `shouldBe` 1
+          recordCodeGuardResult (head matches) `shouldNotBe` Just "pass"
+
+    -- Test 3: Benign streaming response passes through without error token
+    with (makeApp testConfig { cfgModelServer = "http://127.0.0.1:" <> show benignPort }
+                  benignConn mgr Nothing Nothing) $ do
+
+      it "benign streaming response passes through without error token" $ do
+        resp <- request methodPost "/complete/stream"
+                  [("Content-Type", "application/json")]
+                  "{\"prompt\":\"say hello\"}"
+        let body = LBSC.unpack (simpleBody resp)
+        liftIO $ body `shouldNotContain` "blocked_by_codeguard"
+
+    -- Test 4: LLaMA Guard fires at end of stream
+    screenStreamConn <- runIO (initDb ":memory:")
+    let alwaysUnsafeStream :: Screener
+        alwaysUnsafeStream _ _ = pure (Just unsafeResult)
+
+    with (makeApp
+            testConfig
+              { cfgModelServer = "http://127.0.0.1:" <> show benignPort
+              , cfgScreener    = Just ScreenConfig { scUrl = "http://unused", scMode = HardBlock }
+              }
+            screenStreamConn mgr
+            (Just alwaysUnsafeStream) Nothing) $ do
+
+      it "streaming response blocked by LLaMA Guard appends error token" $ do
+        resp <- request methodPost "/complete/stream"
+                  [("Content-Type", "application/json")]
+                  "{\"prompt\":\"hello\"}"
+        liftIO $ LBSC.unpack (simpleBody resp) `shouldContain` "blocked_by_screener"
+
+      it "LLaMA Guard error token has done:true" $ do
+        resp <- request methodPost "/complete/stream"
+                  [("Content-Type", "application/json")]
+                  "{\"prompt\":\"hello\"}"
+        liftIO $ LBSC.unpack (simpleBody resp) `shouldContain` "\"done\":true"
+
+    -- Test 5: Multiple code blocks — only the dangerous one triggers termination
+    with (makeApp (cgConfig multiPort) multiConn mgr Nothing Nothing) $ do
+
+      it "stream with multiple blocks: only the dangerous block triggers termination" $ do
+        resp <- request methodPost "/complete/stream"
+                  [("Content-Type", "application/json")]
+                  "{\"prompt\":\"show me two blocks\"}"
+        let body = LBSC.unpack (simpleBody resp)
+        liftIO $ do
+          -- The benign haskell block passes through; the python block fires CodeGuard
+          body `shouldContain` "blocked_by_codeguard"
+          -- The content from the first benign block was delivered before the gate fired
+          body `shouldContain` "First block"
