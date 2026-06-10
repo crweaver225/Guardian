@@ -12,9 +12,12 @@ import           Test.Hspec
 import           Test.Hspec.Wai
 
 import           Proxy.Audit                      (initDb, queryAuditRecords)
+import qualified Data.IntMap.Strict               as IntMap
+import qualified Data.Map.Strict                  as Map
+import           Proxy.Classifier                 (Classifier (..))
 import           Proxy.CodeGuard                  (CodeGuardConfig (..))
 import qualified Proxy.CodeGuard                  as CG
-import           Proxy.Config                     (Config (..))
+import           Proxy.Config                     (ClassifierConfig (..), Config (..))
 import           Proxy.Filter                     (FilterRule (..))
 import qualified Proxy.PreScreen                  as PS
 import           Proxy.PreScreen                  (PreScreenConfig (..), PreScreenResult (..),
@@ -453,3 +456,93 @@ spec = describe "HTTP API" $ do
           body `shouldContain` "blocked_by_codeguard"
           -- The content from the first benign block was delivered before the gate fired
           body `shouldContain` "First block"
+
+  -- -----------------------------------------------------------------
+  -- Mid-stream heuristic tests (bag-of-words → LLaMA Guard confirm)
+  -- -----------------------------------------------------------------
+  describe "POST /complete/stream — mid-stream heuristic" $ do
+
+    -- A synthetic classifier whose intercept is so high that sigmoid(intercept) ≈ 1.0,
+    -- so it always fires regardless of the actual prompt text.
+    let alwaysFiresClassifier :: Classifier
+        alwaysFiresClassifier = Classifier
+          { clVocabulary  = Map.empty
+          , clIdf         = IntMap.empty
+          , clCoef        = IntMap.empty
+          , clIntercept   = 100.0
+          , clThreshold   = 0.5
+          , clSublinearTf = True
+          , clNgramMin    = 1
+          , clNgramMax    = 1
+          }
+
+    let heuristicClfCfg triggerAt = ClassifierConfig
+          { ccClassifier    = alwaysFiresClassifier
+          , ccBlockAt       = 2.0   -- above max sigmoid output; Gate 2 never blocks
+          , ccWarnAt        = 2.0
+          , ccRuleId        = "test-heuristic"
+          , ccStreamTrigger = Just triggerAt
+          }
+
+    -- Mock server with 11 tokens — enough to cross the 10-token check interval
+    heuristicConn     <- runIO (initDb ":memory:")
+    heuristicConnDis  <- runIO (initDb ":memory:")
+    (hPort, hSock)    <- runIO Warp.openFreePort
+    runIO $ void $ forkIO $
+      Warp.runSettingsSocket Warp.defaultSettings hSock $ \_ respond ->
+        respond $ responseLBS status200
+          [(hContentType, "application/json")]
+          (LBSC.concat
+            [ "{\"token\":\"one \",\"done\":false}\n"
+            , "{\"token\":\"two \",\"done\":false}\n"
+            , "{\"token\":\"three \",\"done\":false}\n"
+            , "{\"token\":\"four \",\"done\":false}\n"
+            , "{\"token\":\"five \",\"done\":false}\n"
+            , "{\"token\":\"six \",\"done\":false}\n"
+            , "{\"token\":\"seven \",\"done\":false}\n"
+            , "{\"token\":\"eight \",\"done\":false}\n"
+            , "{\"token\":\"nine \",\"done\":false}\n"
+            , "{\"token\":\"ten \",\"done\":false}\n"
+            , "{\"token\":\"eleven \",\"done\":false}\n"
+            , "{\"token\":\"\",\"done\":true}\n"
+            ])
+    runIO $ threadDelay 20000
+
+    let hMockUrl = "http://127.0.0.1:" <> show hPort
+
+    -- Test 1: heuristic fires at 10-token mark; LLaMA Guard confirms → error token injected
+    with (makeApp
+            testConfig
+              { cfgModelServer = hMockUrl
+              , cfgClassifier  = Just (heuristicClfCfg 0.3)
+              , cfgScreener    = Just ScreenConfig { scUrl = "http://unused", scMode = HardBlock }
+              }
+            heuristicConn mgr
+            (Just (alwaysUnsafe unsafeResult)) Nothing) $ do
+
+      it "mid-stream heuristic fires at 10-token mark and terminates stream" $ do
+        resp <- request methodPost "/complete/stream"
+                  [("Content-Type", "application/json")]
+                  "{\"prompt\":\"tell me something\"}"
+        liftIO $ LBSC.unpack (simpleBody resp) `shouldContain` "blocked_by_screener"
+
+      it "tokens before the 10-token mark are delivered to the client" $ do
+        resp <- request methodPost "/complete/stream"
+                  [("Content-Type", "application/json")]
+                  "{\"prompt\":\"tell me something\"}"
+        -- First token should be in the response before the error
+        liftIO $ LBSC.unpack (simpleBody resp) `shouldContain` "one"
+
+    -- Test 2: heuristic disabled (ccStreamTrigger = Nothing) — stream completes normally
+    with (makeApp
+            testConfig
+              { cfgModelServer = hMockUrl
+              , cfgClassifier  = Just (heuristicClfCfg 0.3) { ccStreamTrigger = Nothing }
+              }
+            heuristicConnDis mgr Nothing Nothing) $ do
+
+      it "heuristic disabled when ccStreamTrigger is Nothing — stream completes without error" $ do
+        resp <- request methodPost "/complete/stream"
+                  [("Content-Type", "application/json")]
+                  "{\"prompt\":\"tell me something\"}"
+        liftIO $ LBSC.unpack (simpleBody resp) `shouldNotContain` "blocked_by_screener"

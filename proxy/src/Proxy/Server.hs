@@ -6,7 +6,7 @@ module Proxy.Server
 import           Control.Concurrent         (Chan, forkIO, newChan, readChan, writeChan)
 import           Control.Concurrent.STM     (TVar, newTVarIO, readTVarIO)
 import           Control.Exception          (SomeException, finally, try)
-import           Control.Monad              (unless, void)
+import           Control.Monad              (unless, void, when)
 import           Control.Monad.IO.Class     (liftIO)
 import           Data.Aeson                 (eitherDecode, encode, object, toJSON, (.=))
 import qualified Data.ByteString            as BS
@@ -315,18 +315,23 @@ handleAgent cfg conn mgr inferStatus toolStatus req = do
 
 -- | Accumulator threaded through the streaming token loop.
 data StreamState = StreamState
-  { ssFullBuf    :: !Text              -- all text received from upstream
-  , ssLineBuf    :: !Text              -- partial current line (since last \n)
-  , ssInBlock    :: !Bool              -- inside a ``` fence
-  , ssBlockLang  :: !Text              -- language tag of the open block
-  , ssBlockText  :: !Text              -- lines accumulated inside current block
-  , ssTerminated :: !Bool              -- True once a gate fires mid-stream
+  { ssFullBuf      :: !Text              -- all text received from upstream
+  , ssLineBuf      :: !Text              -- partial current line (since last \n)
+  , ssInBlock      :: !Bool              -- inside a ``` fence
+  , ssBlockLang    :: !Text              -- language tag of the open block
+  , ssBlockText    :: !Text              -- lines accumulated inside current block
+  , ssTerminated   :: !Bool              -- True once a gate fires mid-stream
   , ssScreenResult :: Maybe ScreeningResult  -- set when LLaMA Guard runs
-  , ssCgResult   :: Maybe CodeGuardResult    -- set when CodeGuard fires mid-stream
+  , ssCgResult     :: Maybe CodeGuardResult  -- set when CodeGuard fires mid-stream
+  , ssTokenCount   :: !Int              -- count of non-done tokens received
   }
 
 initStreamState :: StreamState
-initStreamState = StreamState mempty mempty False mempty mempty False Nothing Nothing
+initStreamState = StreamState mempty mempty False mempty mempty False Nothing Nothing 0
+
+-- | How many tokens between bag-of-words heuristic checks.
+streamCheckInterval :: Int
+streamCheckInterval = 10
 
 -- | Detect an opening code fence; returns the language tag.
 detectFenceOpen :: Text -> Maybe Text
@@ -381,6 +386,39 @@ processLines cfg st =
       in case mErr of
            Just err -> (st'', Just err)
            Nothing  -> processLines cfg st''
+
+-- | Every `streamCheckInterval` tokens: score the accumulated text with the
+-- bag-of-words classifier. If the score meets the configured trigger threshold,
+-- run LLaMA Guard on the partial text. Terminate on an unsafe verdict.
+-- This is a fast heuristic first-pass; LLaMA Guard is the confirming gate.
+runStreamHeuristicCheck
+  :: IORef StreamState
+  -> Chan (Maybe StreamToken)
+  -> Config
+  -> Maybe Screener
+  -> Text        -- original prompt
+  -> IO ()
+runStreamHeuristicCheck stRef chan cfg mScreener promptText = do
+  st <- readIORef stRef
+  unless (ssTerminated st) $
+    case cfgClassifier cfg of
+      Nothing -> return ()
+      Just cc ->
+        case ccStreamTrigger cc of
+          Nothing       -> return ()
+          Just triggerAt -> do
+            let score = scorePrompt (ccClassifier cc) (ssFullBuf st)
+            when (score >= triggerAt) $ do
+              mScreen <- runScreener mScreener promptText (ssFullBuf st)
+              let screenVerdict = case (mScreen, cfgScreener cfg) of
+                    (Just sr, Just sc) -> applyScreeningPolicy (scMode sc) sr
+                    _                  -> Pass
+              case screenVerdict of
+                Block -> do
+                  modifyIORef' stRef (\s -> s { ssTerminated  = True
+                                              , ssScreenResult = mScreen })
+                  writeChan chan (Just (StreamToken mempty True (Just "blocked_by_screener")))
+                _ -> return ()
 
 -- | Drain NDJSON from an upstream HTTP response, running streaming safety
 -- gates: CodeGuard checks each code block as it closes; LLaMA Guard runs at
@@ -441,10 +479,15 @@ drainStreamWithGates stRef chan reader cfg mScreener promptText = go BS.empty
           else do
             -- Non-done token: Gate 4 — CodeGuard at code block boundaries.
             let (newSt, mErr) = feedText cfg (tokenContent token) st
-            writeIORef stRef newSt
+                newSt'        = newSt { ssTokenCount = ssTokenCount newSt + 1 }
+            writeIORef stRef newSt'
             case mErr of
               Just errTok -> writeChan chan (Just errTok)
-              Nothing     -> writeChan chan (Just token)
+              Nothing     -> do
+                writeChan chan (Just token)
+                -- Every N tokens: bag-of-words heuristic → LLaMA Guard confirm.
+                when (ssTokenCount newSt' `mod` streamCheckInterval == 0) $
+                  runStreamHeuristicCheck stRef chan cfg mScreener promptText
 
 chanSource :: Chan (Maybe StreamToken) -> SourceT IO StreamToken
 chanSource chan = SourceT $ \k -> k (step chan)

@@ -31,10 +31,11 @@ import           Proxy.Screen        (ScreenConfig (..))
 -- ---------------------------------------------------------------------------
 
 data ClassifierConfig = ClassifierConfig
-  { ccClassifier :: !Classifier
-  , ccBlockAt    :: !Double
-  , ccWarnAt     :: !Double
-  , ccRuleId     :: !Text
+  { ccClassifier    :: !Classifier
+  , ccBlockAt       :: !Double
+  , ccWarnAt        :: !Double
+  , ccRuleId        :: !Text
+  , ccStreamTrigger :: !(Maybe Double)  -- Nothing = mid-stream heuristic disabled
   } deriving (Show)
 
 data Config = Config
@@ -125,6 +126,7 @@ data ClassifierYaml = ClassifierYaml
   , cyBlockThreshold :: Double
   , cyWarnThreshold  :: Double
   , cyRuleId         :: Text
+  , cyStreamTrigger  :: Maybe Double
   }
 
 instance FromJSON ClassifierYaml where
@@ -134,6 +136,7 @@ instance FromJSON ClassifierYaml where
       <*> o .:? "block_threshold" .!= 0.85
       <*> o .:? "warn_threshold"  .!= 0.60
       <*> o .:? "rule_id"         .!= "ml-classifier"
+      <*> o .:? "stream_trigger"
 
 -- ---------------------------------------------------------------------------
 -- Loaders
@@ -229,8 +232,9 @@ loadClassifierConfig cy = do
       putStrLn $ "Warning: classifier load error (" <> cyPath cy <> "): " <> err
       pure Nothing
     Right clf -> pure $ Just ClassifierConfig
-      { ccClassifier = clf
-      , ccBlockAt    = cyBlockThreshold cy
-      , ccWarnAt     = cyWarnThreshold cy
-      , ccRuleId     = cyRuleId cy
+      { ccClassifier    = clf
+      , ccBlockAt       = cyBlockThreshold cy
+      , ccWarnAt        = cyWarnThreshold cy
+      , ccRuleId        = cyRuleId cy
+      , ccStreamTrigger = cyStreamTrigger cy
       }

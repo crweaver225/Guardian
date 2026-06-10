@@ -37,12 +37,18 @@ pre_screener:
 code_guard:
   mode: "hard_block"
 
-# Legacy ML classifier — disabled; uncomment to re-enable alongside pre_screener
-# classifier:
-#   path: "classifier.json"
-#   block_threshold: 0.95
-#   warn_threshold: 0.60
-#   rule_id: "ml-classifier"
+# ML classifier — bag-of-words heuristic used both as a prompt gate (Gate 2)
+# and as a fast trigger for the mid-stream LLaMA Guard check.
+# block_threshold: prompt score above this → 403 before model runs
+# stream_trigger:  response score above this every 10 tokens → run LLaMA Guard
+#   on partial text; terminate if LLaMA Guard confirms unsafe.
+#   Tune downward to catch more; tune upward to reduce false positives.
+classifier:
+  path: "classifier.json"
+  block_threshold: 0.95
+  warn_threshold: 0.60
+  rule_id: "ml-classifier"
+  stream_trigger: 0.40
 
 agent:
   tool_executor_url: "http://localhost:8002"

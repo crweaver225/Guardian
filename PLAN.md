@@ -782,10 +782,17 @@ New `make fetch-promptguard` target. Model files gitignored under `models/`.
 - [x] `tokenError` field added to `StreamToken`
 - [x] Test suite additions (10 new tests, 203 total)
 
+**Phase 9 extension — mid-stream bag-of-words heuristic:**
+- `ccStreamTrigger :: Maybe Double` added to `ClassifierConfig` / YAML (`stream_trigger` key); `Nothing` = disabled
+- `ssTokenCount :: Int` added to `StreamState`; `streamCheckInterval = 10` constant
+- `runStreamHeuristicCheck` — every 10 non-done tokens, scores accumulated text with the bag-of-words classifier; if score >= `stream_trigger`, runs LLaMA Guard on partial text; terminates on unsafe verdict (terminate-on-confirmation strategy)
+- 3 additional tests (206 total)
+
 **Acceptance criteria:**
 1. A streaming response containing a `rm -rf /` shell block has generation interrupted at the block boundary; client receives the error token ✅
 2. A streaming response that LLaMA Guard would block on non-streaming also triggers an error token on streaming ✅
-3. All 203 proxy tests pass ✅
+3. When `stream_trigger` is set, the bag-of-words heuristic fires every 10 tokens and terminates early when LLaMA Guard confirms unsafe ✅
+4. All 206 proxy tests pass ✅
 
 ---
 
