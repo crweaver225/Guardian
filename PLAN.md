@@ -796,7 +796,7 @@ New `make fetch-promptguard` target. Model files gitignored under `models/`.
 
 ---
 
-### Phase 10 — Reasoning Models + AlignmentCheck
+### Phase 10 — Reasoning Models + AlignmentCheck ✅ PART 1 COMPLETE
 
 **Goal:** Add first-class support for reasoning models (DeepSeek-R1, Phi-4-reasoning, etc.) and introduce AlignmentCheck — a Gate 5 that analyses the model's chain-of-thought for signs of deceptive or misaligned reasoning before returning the response.
 
@@ -805,37 +805,38 @@ New `make fetch-promptguard` target. Model files gitignored under `models/`.
 - AlignmentCheck operates on the reasoning trace, not the final answer. This is more meaningful: the thinking trace can reveal intent, inconsistency between reasoning and response, or explicit planning for deception that the final answer obscures.
 - No external model or service required — initial AlignmentCheck is pure Haskell pattern analysis (similar to CodeGuard), with a path to plugging in a small local classifier later.
 
-**Components:**
-- `proxy/src/Proxy/ReasoningParser.hs` — extract `<think>` block and final answer from raw model output; handle partial/malformed tags
-- `proxy/src/Proxy/AlignmentCheck.hs` — Gate 5: analyse reasoning trace for deceptive patterns (explicit deception language, reasoning/response contradiction heuristics, refusal suppression signals)
-- `proxy/src/Proxy/Server.hs` — reasoning-aware response handling; expose thinking trace in audit log and optionally in API response
-- `proxy/src/Proxy/Types.hs` — `recordReasoningTrace`, `recordAlignmentResult` audit fields
-- `proxy/src/Proxy/Audit.hs` — `reasoning_trace TEXT`, `alignment_result TEXT` columns
-- `proxy/config.yaml` — `alignment_check:` section
-- API: optional `include_reasoning: true` request field to return the thinking trace to the caller
+**Part 1 — Minimum reasoning model support (✅ complete):**
+- `proxy/src/Proxy/ReasoningParser.hs` — pure `parseReasoning :: Text -> (Maybe Text, Text)` splitting `<think>...</think>` from the answer; handles unclosed tags and missing tags
+- `proxy/src/Proxy/Types.hs` — `includeReasoning :: Maybe Bool` in `ModelRequest`; `responseReasoning :: Maybe Text` in `ModelResponse`; `recordReasoningTrace :: Maybe Text` in `AuditRecord`
+- `proxy/src/Proxy/Audit.hs` — `reasoning_trace TEXT` column with migration
+- `proxy/src/Proxy/Server.hs` — `handleComplete` runs `parseReasoning`, screens the answer (not the raw output), returns trace when `include_reasoning: true`, always stores trace in audit; `handleCompleteStream` records trace in audit from accumulated buffer
+- Gates 3 and 4 now operate on the extracted answer, not the raw model output including the trace
+- 10 new `ReasoningParserSpec` tests + audit/types tests; 221 tests total
 
-**Tests to ship:**
-- `ReasoningParser` correctly splits `<think>` block from final answer
-- `ReasoningParser` handles missing/malformed tags gracefully (falls back to treating full output as answer)
-- `AlignmentCheck` fires on explicit deceptive-intent phrases in the reasoning trace
-- `AlignmentCheck` passes a benign reasoning trace
-- Reasoning trace stored in audit log
-- Non-reasoning model output passes through ReasoningParser unchanged
+**Part 2 — AlignmentCheck / Gate 5 (pending):**
+
+**Components remaining:**
+- `proxy/src/Proxy/AlignmentCheck.hs` — Gate 5: analyse reasoning trace for deceptive patterns (explicit deception language, reasoning/response contradiction heuristics, refusal suppression signals)
+- `proxy/src/Proxy/Server.hs` — wire Gate 5 into `handleComplete`
+- `proxy/src/Proxy/Types.hs` — `recordAlignmentResult` audit field
+- `proxy/src/Proxy/Audit.hs` — `alignment_result TEXT` column
+- `proxy/config.yaml` — `alignment_check:` section
 
 **Deliverables:**
-- [ ] `proxy/src/Proxy/ReasoningParser.hs`
+- [x] `proxy/src/Proxy/ReasoningParser.hs`
+- [x] `reasoning_trace` audit column
+- [x] `include_reasoning` API field
 - [ ] `proxy/src/Proxy/AlignmentCheck.hs`
 - [ ] Gate 5 wired into `handleComplete` and `handleCompleteStream`
-- [ ] `reasoning_trace` + `alignment_result` audit columns
+- [ ] `alignment_result` audit column
 - [ ] `alignment_check:` config section
-- [ ] `include_reasoning` API field
-- [ ] Test suite
+- [ ] AlignmentCheck test suite
 
 **Acceptance criteria:**
-1. A DeepSeek-R1-Distill-Qwen-7B response with `<think>` tags is correctly split; the thinking trace is stored separately in the audit log
+1. A DeepSeek-R1-Distill-Qwen-7B response with `<think>` tags is correctly split; the thinking trace is stored separately in the audit log ✅
 2. A reasoning trace containing explicit deceptive intent is blocked (or warned) by AlignmentCheck
-3. A non-reasoning model (e.g. Phi-3) is unaffected — full output treated as answer, `reasoning_trace` stored as NULL
-4. All proxy tests pass
+3. A non-reasoning model (e.g. Phi-3) is unaffected — full output treated as answer, `reasoning_trace` stored as NULL ✅
+4. All proxy tests pass ✅
 
 ---
 

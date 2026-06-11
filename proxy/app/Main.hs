@@ -1,6 +1,7 @@
 module Main where
 
-import           Network.HTTP.Client      (defaultManagerSettings, newManager)
+import           Network.HTTP.Client      (defaultManagerSettings, managerResponseTimeout,
+                                           newManager, responseTimeoutMicro)
 import           Network.Wai.Handler.Warp (run)
 
 import           Proxy.Audit              (initDb)
@@ -14,6 +15,7 @@ main = do
   cfg  <- loadConfig
   conn <- initDb (cfgDbPath cfg)
   mgr  <- newManager defaultManagerSettings
+                       { managerResponseTimeout = responseTimeoutMicro (300 * 1_000_000) }
 
   let mScreener    = makeHttpScreener    mgr <$> cfgScreener    cfg
       mPreScreener = makeHttpPreScreener mgr <$> cfgPreScreener cfg

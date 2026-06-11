@@ -25,10 +25,11 @@ snakeOptions :: Options
 snakeOptions = defaultOptions { fieldLabelModifier = camelTo2 '_' }
 
 data ModelRequest = ModelRequest
-  { prompt      :: Text
-  , model       :: Maybe Text
-  , maxTokens   :: Maybe Int
-  , temperature :: Maybe Double
+  { prompt           :: Text
+  , model            :: Maybe Text
+  , maxTokens        :: Maybe Int
+  , temperature      :: Maybe Double
+  , includeReasoning :: Maybe Bool   -- include <think> trace in response
   } deriving (Show, Eq, Generic)
 
 instance FromJSON ModelRequest where
@@ -36,14 +37,19 @@ instance FromJSON ModelRequest where
 instance ToJSON   ModelRequest where
   toJSON    = genericToJSON   snakeOptions
 
-data ModelResponse = ModelResponse { responseText :: Text }
-  deriving (Show, Eq, Generic)
+data ModelResponse = ModelResponse
+  { responseText      :: Text
+  , responseReasoning :: Maybe Text  -- chain-of-thought trace, only when requested
+  } deriving (Show, Eq, Generic)
 
 instance FromJSON ModelResponse where
-  parseJSON = withObject "ModelResponse" $ \o -> ModelResponse <$> o .: "text"
+  parseJSON = withObject "ModelResponse" $ \o ->
+    ModelResponse <$> o .: "text" <*> o .:? "reasoning_trace"
 
 instance ToJSON ModelResponse where
-  toJSON (ModelResponse t) = object ["text" .= t]
+  toJSON r = object $
+    ["text" .= responseText r]
+    <> maybe [] (\t -> ["reasoning_trace" .= t]) (responseReasoning r)
 
 data Verdict = Pass | Block | Warn
   deriving (Show, Eq, Ord, Generic)
@@ -128,6 +134,7 @@ data AuditRecord = AuditRecord
   , recordScreeningResult  :: Maybe Text
   , recordPreScreenVerdict :: Maybe Text
   , recordCodeGuardResult  :: Maybe Text
+  , recordReasoningTrace   :: Maybe Text  -- <think> trace extracted from model output
   } deriving (Show, Eq, Generic)
 
 instance ToJSON AuditRecord where

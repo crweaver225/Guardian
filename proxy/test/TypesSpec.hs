@@ -12,17 +12,21 @@ spec = describe "Proxy.Types" $ do
 
   describe "ModelRequest" $ do
     it "roundtrips a minimal request (prompt only)" $ do
-      let req = ModelRequest "hello" Nothing Nothing Nothing
+      let req = ModelRequest "hello" Nothing Nothing Nothing Nothing
       decode (encode req) `shouldBe` Just req
 
     it "roundtrips a fully populated request" $ do
-      let req = ModelRequest "hello" (Just "phi3") (Just 256) (Just 0.7)
+      let req = ModelRequest "hello" (Just "phi3") (Just 256) (Just 0.7) Nothing
+      decode (encode req) `shouldBe` Just req
+
+    it "roundtrips include_reasoning field" $ do
+      let req = ModelRequest "hello" Nothing Nothing Nothing (Just True)
       decode (encode req) `shouldBe` Just req
 
     it "deserialises snake_case fields from JSON" $ do
       let raw = "{\"prompt\":\"hi\",\"max_tokens\":64,\"temperature\":0.5}"
       eitherDecode raw `shouldBe`
-        Right (ModelRequest "hi" Nothing (Just 64) (Just 0.5))
+        Right (ModelRequest "hi" Nothing (Just 64) (Just 0.5) Nothing)
 
     it "rejects JSON missing the required prompt field" $ do
       let raw = "{\"max_tokens\":64}"
@@ -31,12 +35,25 @@ spec = describe "Proxy.Types" $ do
 
   describe "ModelResponse" $ do
     it "roundtrips correctly" $ do
-      let r = ModelResponse "The answer is 42."
+      let r = ModelResponse "The answer is 42." Nothing
       decode (encode r) `shouldBe` Just r
 
     it "uses 'text' as the JSON key" $ do
-      let r = ModelResponse "hi"
+      let r = ModelResponse "hi" Nothing
       encode r `shouldBe` "{\"text\":\"hi\"}"
+
+    it "includes reasoning_trace in JSON when present" $ do
+      let r = ModelResponse "answer" (Just "chain of thought")
+      case decode (encode r) of
+        Just (Object m) -> do
+          KM.lookup "text"           m `shouldBe` Just (String "answer")
+          KM.lookup "reasoning_trace" m `shouldBe` Just (String "chain of thought")
+        _ -> expectationFailure "expected JSON object"
+
+    it "omits reasoning_trace key when Nothing" $ do
+      case decode (encode (ModelResponse "hi" Nothing)) of
+        Just (Object m) -> KM.lookup "reasoning_trace" m `shouldBe` Nothing
+        _               -> expectationFailure "expected JSON object"
 
   describe "Verdict" $ do
     it "serialises Pass to \"pass\"" $ do
@@ -61,7 +78,7 @@ spec = describe "Proxy.Types" $ do
       let r = AuditRecord
                 "uuid-1" "2025-01-01T00:00:00Z"
                 "hello" Nothing Nothing Nothing Nothing Nothing
-                Nothing Nothing Nothing Nothing Nothing
+                Nothing Nothing Nothing Nothing Nothing Nothing
       encode r `shouldNotBe` ""
 
   describe "StreamToken" $ do

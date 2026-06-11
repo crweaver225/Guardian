@@ -26,6 +26,7 @@ record rid ts =
     , recordScreeningResult  = Nothing
     , recordPreScreenVerdict = Nothing
     , recordCodeGuardResult  = Nothing
+    , recordReasoningTrace   = Nothing
     }
 
 spec :: Spec
@@ -141,6 +142,22 @@ spec = describe "Proxy.Audit" $ do
       insertAuditRecord conn (record "id-1" "2025-01-01T00:00:00Z")
       rows <- queryAuditRecords conn 10
       recordCodeGuardResult (head rows) `shouldBe` Nothing
+      close conn
+
+    it "stores reasoning_trace when present" $ do
+      conn <- initDb ":memory:"
+      let r = (record "id-1" "2025-01-01T00:00:00Z")
+                { recordReasoningTrace = Just "step 1: think, step 2: answer" }
+      insertAuditRecord conn r
+      rows <- queryAuditRecords conn 10
+      recordReasoningTrace (head rows) `shouldBe` Just "step 1: think, step 2: answer"
+      close conn
+
+    it "stores NULL for reasoning_trace when not set" $ do
+      conn <- initDb ":memory:"
+      insertAuditRecord conn (record "id-1" "2025-01-01T00:00:00Z")
+      rows <- queryAuditRecords conn 10
+      recordReasoningTrace (head rows) `shouldBe` Nothing
       close conn
 
   describe "queryAuditRecords" $ do

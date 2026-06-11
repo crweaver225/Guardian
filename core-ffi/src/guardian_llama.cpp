@@ -67,7 +67,7 @@ char* guardian_complete(
         prompt, static_cast<int32_t>(strlen(prompt)),
         tokens.data(), static_cast<int32_t>(tokens.size()),
         /*add_special=*/true,
-        /*parse_special=*/false
+        /*parse_special=*/true
     );
     if (n_prompt < 0 || n_prompt >= n_ctx) return nullptr;
     tokens.resize(n_prompt);
@@ -96,9 +96,9 @@ char* guardian_complete(
 
         if (llama_vocab_is_eog(vocab, token)) break;
 
-        // Convert token id → text piece.
+        // Convert token id → text piece (special=true so <think>/<｜..｜> appear).
         char piece[256];
-        int n_piece = llama_token_to_piece(vocab, token, piece, sizeof(piece), 0, false);
+        int n_piece = llama_token_to_piece(vocab, token, piece, sizeof(piece), 0, true);
         if (n_piece > 0) result.append(piece, static_cast<size_t>(n_piece));
 
         // Feed the generated token back in.
@@ -197,7 +197,7 @@ int guardian_complete_stream(
         prompt, static_cast<int32_t>(strlen(prompt)),
         tokens.data(), static_cast<int32_t>(tokens.size()),
         /*add_special=*/true,
-        /*parse_special=*/false
+        /*parse_special=*/true
     );
     if (n_prompt < 0 || n_prompt >= n_ctx) return -1;
     tokens.resize(n_prompt);
@@ -219,7 +219,7 @@ int guardian_complete_stream(
         if (llama_vocab_is_eog(vocab, token)) break;
 
         char piece[257];
-        int n_piece = llama_token_to_piece(vocab, token, piece, 256, 0, false);
+        int n_piece = llama_token_to_piece(vocab, token, piece, 256, 0, true);
         if (n_piece > 0) {
             piece[n_piece] = '\0';
             cb(piece, user_data);

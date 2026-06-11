@@ -9,12 +9,14 @@ library
     Proxy.Admin
     Proxy.Agent
     Proxy.Audit
+    Proxy.ChatTemplate
     Proxy.Classifier
     Proxy.CodeGuard
     Proxy.Config
     Proxy.Filter
     Proxy.HealthCheck
     Proxy.PreScreen
+    Proxy.ReasoningParser
     Proxy.Sandbox
     Proxy.Screen
     Proxy.Server
@@ -65,11 +67,13 @@ test-suite guardian-proxy-test
     AdminSpec
     AgentSpec
     AuditSpec
+    ChatTemplateSpec
     ClassifierSpec
     CodeGuardSpec
     FilterSpec
     HealthCheckSpec
     PreScreenSpec
+    ReasoningParserSpec
     ScreenSpec
     ServerSpec
     ToolsSpec

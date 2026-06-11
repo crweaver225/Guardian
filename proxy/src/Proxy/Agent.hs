@@ -115,10 +115,11 @@ runAgent filterFn sandbox req =
             }
       | otherwise = do
           let modelReq = ModelRequest
-                { prompt      = ctx
-                , model       = agentModel req
-                , maxTokens   = agentMaxTokens req
-                , temperature = agentTemperature req
+                { prompt           = ctx
+                , model            = agentModel req
+                , maxTokens        = agentMaxTokens req
+                , temperature      = agentTemperature req
+                , includeReasoning = Nothing
                 }
           -- Safety check on the conversation context before inference
           let fr = filterFn modelReq
@@ -140,7 +141,7 @@ runAgent filterFn sandbox req =
                     , agentIterations  = n
                     , agentTermination = InferenceError (sandboxErrText err)
                     }
-                Right (ModelResponse genText) ->
+                Right (ModelResponse genText _) ->
                   let steps' = StepGeneration genText : steps
                   in case parseToolCall genText of
                     -- No tool call: this is the final answer

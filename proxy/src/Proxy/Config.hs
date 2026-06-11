@@ -17,6 +17,7 @@ import           System.Directory    (doesFileExist)
 import           System.Environment  (lookupEnv)
 import           Text.Read           (readMaybe)
 
+import           Proxy.ChatTemplate  (ChatTemplate)
 import           Proxy.Classifier    (Classifier, loadClassifier)
 import qualified Proxy.CodeGuard     as CG
 import           Proxy.CodeGuard     (CodeGuardConfig (..))
@@ -51,6 +52,7 @@ data Config = Config
   , cfgScreener          :: Maybe ScreenConfig      -- Nothing = post-screening disabled
   , cfgPreScreener       :: Maybe PreScreenConfig   -- Nothing = pre-screening disabled
   , cfgCodeGuard         :: Maybe CodeGuardConfig   -- Nothing = code-guard disabled
+  , cfgChatTemplate      :: Maybe ChatTemplate      -- Nothing = /reason endpoint disabled
   } deriving (Show)
 
 -- ---------------------------------------------------------------------------
@@ -77,6 +79,7 @@ data FilterConfig = FilterConfig
   , filterConfigScreener    :: Maybe ScreenerYaml
   , filterConfigPreScreener :: Maybe PreScreenerYaml
   , filterConfigCodeGuard   :: Maybe CodeGuardYaml
+  , filterConfigChatTemplate :: Maybe ChatTemplate
   }
 
 instance FromJSON FilterConfig where
@@ -88,6 +91,7 @@ instance FromJSON FilterConfig where
       <*> o .:? "screener"
       <*> o .:? "pre_screener"
       <*> o .:? "code_guard"
+      <*> o .:? "chat_template"
 
 data ScreenerYaml = ScreenerYaml
   { syUrl  :: String
@@ -167,6 +171,7 @@ loadConfig = do
     , cfgScreener         = msc
     , cfgPreScreener      = mpsc
     , cfgCodeGuard        = mcg
+    , cfgChatTemplate     = filterConfigChatTemplate fc
     }
 
 -- | Read only the filter_rules from a config file.
@@ -191,13 +196,13 @@ loadFilterConfig :: FilePath -> IO FilterConfig
 loadFilterConfig path = do
   exists <- doesFileExist path
   if not exists
-    then pure (FilterConfig [] Nothing Nothing Nothing Nothing Nothing)
+    then pure (FilterConfig [] Nothing Nothing Nothing Nothing Nothing Nothing)
     else do
       result <- Yaml.decodeFileEither path
       case result of
         Left err -> do
           putStrLn $ "Warning: filter config parse error: " <> Yaml.prettyPrintParseException err
-          pure (FilterConfig [] Nothing Nothing Nothing Nothing Nothing)
+          pure (FilterConfig [] Nothing Nothing Nothing Nothing Nothing Nothing)
         Right fc -> pure fc
 
 parseScreenerYaml :: ScreenerYaml -> Maybe ScreenConfig

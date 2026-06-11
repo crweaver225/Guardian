@@ -24,7 +24,7 @@ blockRuleWith :: Text -> Text -> FilterRule
 blockRuleWith pat exempt = (blockRule pat) { ruleExemption = Just exempt }
 
 req :: Text -> ModelRequest
-req p = ModelRequest p Nothing Nothing Nothing
+req p = ModelRequest p Nothing Nothing Nothing Nothing
 
 -- ---------------------------------------------------------------------------
 -- Arbitrary instances for property tests
@@ -56,7 +56,7 @@ instance Arbitrary FilterRule where
 instance Arbitrary ModelRequest where
   arbitrary = do
     p <- getSafe <$> arbitrary
-    pure $ ModelRequest p Nothing Nothing Nothing
+    pure $ ModelRequest p Nothing Nothing Nothing Nothing
 
 -- ---------------------------------------------------------------------------
 -- Spec

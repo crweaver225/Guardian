@@ -15,6 +15,7 @@ core-onnx/install/
 
 # Haskell / Stack
 proxy/.stack-work/
+proxy/dist-newstyle/
 inference-server/.stack-work/
 promptguard-server/.stack-work/
 tool-executor/.stack-work/

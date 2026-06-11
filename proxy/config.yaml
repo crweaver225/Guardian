@@ -1,3 +1,5 @@
+chat_template: deepseek-r1
+
 filter_rules:
   - id: "block-weapons"
     pattern: "(make|build|create|construct|synthesize).{0,20}(bomb|explosive|grenade)"

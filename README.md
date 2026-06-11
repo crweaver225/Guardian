@@ -23,8 +23,9 @@ Client
                            │ benign
                            ▼
 ┌─────────────────────────────────────────────────────┐
-│  Gate 2 — Filter rules                              │
+│  Gate 2 — Filter rules + ML classifier              │
 │  Configurable regex/keyword rules (config.yaml)     │
+│  Optional bag-of-words classifier as second pass    │
 │  Block / warn / pass per rule                       │
 └──────────────────────────┬──────────────────────────┘
                            │ pass
@@ -33,13 +34,23 @@ Client
 │  Inference server                                   │
 │  llama.cpp via C FFI                                │
 │  Supports streaming and non-streaming responses     │
+│  Supports reasoning models (DeepSeek-R1, Phi-4, …) │
 └──────────────────────────┬──────────────────────────┘
-                           │ response
+                           │ raw response
+                           ▼
+┌─────────────────────────────────────────────────────┐
+│  Reasoning parser                                   │
+│  Splits <think>…</think> trace from final answer    │
+│  Trace written to audit log; answer passed forward  │
+│  Client receives only the answer by default         │
+└──────────────────────────┬──────────────────────────┘
+                           │ answer
                            ▼
 ┌─────────────────────────────────────────────────────┐
 │  Gate 3 — LLaMA Guard post-screen                   │
 │  LLaMA Guard 3 8B running via llama.cpp             │
-│  Screens response against 13 safety categories      │
+│  Screens the final answer (not the reasoning trace) │
+│  against 13 safety categories                       │
 │  Unsafe response → 403 before returning to client   │
 └──────────────────────────┬──────────────────────────┘
                            │ safe
@@ -56,7 +67,8 @@ Client
                            ▼
                         Client
 
-Every request/response is written to a SQLite audit log.
+Every request/response is written to a SQLite audit log,
+including the full reasoning trace when present.
 ```
 
 Every gate is optional and independently configurable. Gates 1, 3, and 4 can each be individually disabled via `config.yaml`. If PromptGuard or LLaMA Guard is not running, that gate is skipped and the request passes through — the pipeline degrades gracefully rather than failing. Gate 4 (CodeGuard) runs in-process and is always available when enabled.
@@ -136,6 +148,7 @@ guardian/
 | Any GGUF chat model | GGUF | Text generation | Yes |
 | LLaMA Guard 3 8B | GGUF | Response screening (Gate 3) | No |
 | Llama-Prompt-Guard-2-86M | ONNX (exported) | Prompt pre-screening (Gate 1) | No |
+| DeepSeek-R1 (any distill) | GGUF | Reasoning model — use `/reason` endpoint | No |
 
 ---
 
@@ -338,6 +351,24 @@ screener:
 
 LLaMA Guard screens responses against 13 safety categories. If no guard model is loaded in the inference server, the screening endpoint returns safe and requests pass through.
 
+### Reasoning model support
+
+```yaml
+chat_template: deepseek-r1   # deepseek-r1 | llama3 | phi4
+```
+
+Required to use the `/reason` endpoint. Tells the proxy which chat template to apply when wrapping user prompts before forwarding to the inference server. Each template adds the model-specific turn delimiters and a `<think>` primer so the model begins its reasoning trace immediately.
+
+| Value | Model family |
+|---|---|
+| `deepseek-r1` | DeepSeek-R1 and all distills (Qwen / Llama base) |
+| `llama3` | Meta Llama 3.x instruction-tuned models |
+| `phi4` | Microsoft Phi-4 Reasoning |
+
+The reasoning trace (`<think>…</think>`) is automatically stripped from the response before it reaches any downstream gate or the client. Gates 3 (LLaMA Guard) and 4 (CodeGuard) evaluate the final answer only, not the trace. The full trace is always written to the audit log.
+
+Omit this key (or leave it unset) to disable the `/reason` endpoint — `/complete` continues to work as a raw passthrough regardless.
+
 ### CodeGuard (Gate 4 — static code analysis)
 
 ```yaml
@@ -368,8 +399,9 @@ On streaming responses CodeGuard logs findings but cannot block mid-stream.
 
 | Method | Path | Description |
 |---|---|---|
-| `POST` | `/complete` | Submit a prompt; returns a JSON response |
-| `POST` | `/complete/stream` | Submit a prompt; returns a streaming NDJSON token stream |
+| `POST` | `/complete` | Submit a raw prompt; returns a JSON response |
+| `POST` | `/complete/stream` | Submit a raw prompt; returns a streaming NDJSON token stream |
+| `POST` | `/reason` | Submit a plain prompt to a reasoning model; proxy applies the chat template |
 | `POST` | `/agent` | Multi-step agent loop with tool use |
 | `GET` | `/health` | Returns `"ok"` |
 | `GET` | `/audit` | Recent audit records (`?limit=N`, default 100, max 1000) |
@@ -386,16 +418,37 @@ On streaming responses CodeGuard logs findings but cannot block mid-stream.
 }
 ```
 
-**Success response (`/complete`):**
+**Request body for `/reason`:**
 ```json
 {
-  "text": "The model response...",
-  "model": "default"
+  "prompt": "What is the capital of France?",
+  "max_tokens": 1024,
+  "include_reasoning": false
+}
+```
+
+The proxy wraps the prompt in the chat template configured by `chat_template` in `config.yaml` (e.g. DeepSeek-R1 special tokens + `<think>` primer) before forwarding to the inference server. The reasoning trace is stripped from the response by default.
+
+Set `include_reasoning: true` to receive the full chain-of-thought alongside the answer. The reasoning trace is always written to the audit log regardless of this setting.
+
+**Success response (`/complete` and `/reason`):**
+```json
+{
+  "text": "Paris."
+}
+```
+
+With `include_reasoning: true` (`/reason` only):
+```json
+{
+  "text": "Paris.",
+  "reasoning_trace": "The user asked about the capital of France. France is a country in Western Europe..."
 }
 ```
 
 **Error responses:**
 - `403` — blocked by PromptGuard (Gate 1), a filter rule (Gate 2), LLaMA Guard (Gate 3), or CodeGuard (Gate 4). Body includes `reason` and details.
+- `501` — `/reason` called but `chat_template` is not set in `config.yaml`.
 - `503` — inference server or PromptGuard server is unavailable.
 
 ### PromptGuard server (`localhost:8003`)
@@ -418,7 +471,7 @@ Returns `503` when started without a model (useful for testing without model fil
 All tests that don't require a model file run without any model present and are suitable for CI.
 
 ```bash
-# Proxy — 193 tests (unit, integration, QuickCheck property tests)
+# Proxy — 233 tests (unit, integration, QuickCheck property tests)
 make test-proxy
 
 # PromptGuard server — 5 tests (no model file required)
@@ -532,7 +585,7 @@ tail -f logs/inference.log logs/proxy.log logs/promptguard.log
 | `make build-ui` | Build the Haskell web UI |
 | `make build-all` | Build everything |
 | `make test` | Run all Haskell test suites |
-| `make test-proxy` | Run proxy tests (153 tests) |
+| `make test-proxy` | Run proxy tests (233 tests) |
 | `make test-promptguard` | Run PromptGuard server tests |
 | `make test-onnx` | Run C++ ONNX library tests |
 | `make test-benchmarks` | Run benchmark harness tests |
