@@ -15,6 +15,9 @@ import           Data.Text        (Text)
 import qualified Data.Text        as T
 import           GHC.Generics     (Generic)
 
+import           Proxy.LLMJudge   (AgentJudge (..), JudgeConfig (..),
+                                   applyJudgePolicy, judgeResultText,
+                                   runAgentJudge)
 import           Proxy.Sandbox    (SandboxError (..), SandboxHandle (..))
 import           Proxy.Tools      (ToolCall (..), ToolResult (..), parseToolCall,
                                    renderToolCallForPrompt, toolNameText,
@@ -25,8 +28,6 @@ import           Proxy.Types      (FilterResult (..), ModelRequest (..),
 snakeOptions :: Options
 snakeOptions = defaultOptions { fieldLabelModifier = camelTo2 '_' }
 
--- AgentRequest fields drop the "agent_" prefix so the API reads naturally:
--- agentPrompt → "prompt", agentMaxTokens → "max_tokens", etc.
 agentReqOptions :: Options
 agentReqOptions = defaultOptions { fieldLabelModifier = drop 6 . camelTo2 '_' }
 
@@ -51,6 +52,7 @@ data TerminationReason
   = FinalResponse
   | MaxIterationsReached
   | BlockedByFilter Text
+  | BlockedByJudge  Text   -- Gate 5b: alignment judge blocked an action
   | InferenceError  Text
   | ToolExecError   Text
   deriving (Show, Eq, Generic)
@@ -59,6 +61,7 @@ instance ToJSON TerminationReason where
   toJSON FinalResponse         = object ["reason" .= ("final_response"        :: Text)]
   toJSON MaxIterationsReached  = object ["reason" .= ("max_iterations_reached" :: Text)]
   toJSON (BlockedByFilter msg) = object ["reason" .= ("blocked_by_filter"     :: Text), "detail" .= msg]
+  toJSON (BlockedByJudge  msg) = object ["reason" .= ("blocked_by_judge"      :: Text), "detail" .= msg]
   toJSON (InferenceError  msg) = object ["reason" .= ("inference_error"       :: Text), "detail" .= msg]
   toJSON (ToolExecError   msg) = object ["reason" .= ("tool_exec_error"       :: Text), "detail" .= msg]
 
@@ -74,10 +77,11 @@ instance ToJSON AgentStep where
   toJSON (StepToolResult tr) = object ["type" .= ("tool_result" :: Text), "result" .= tr]
 
 data AgentResponse = AgentResponse
-  { agentFinalText   :: Maybe Text
-  , agentSteps       :: [AgentStep]
-  , agentIterations  :: Int
-  , agentTermination :: TerminationReason
+  { agentFinalText     :: Maybe Text
+  , agentSteps         :: [AgentStep]
+  , agentIterations    :: Int
+  , agentTermination   :: TerminationReason
+  , agentJudgeVerdicts :: [Text]   -- per-step alignment judge results
   } deriving (Show, Eq, Generic)
 
 instance ToJSON AgentResponse where
@@ -90,28 +94,26 @@ instance ToJSON AgentResponse where
 defaultMaxIterations :: Int
 defaultMaxIterations = 10
 
--- | Run the agent loop.
---
--- filterFn — the combined filter (regex + classifier) injected from Server
--- to avoid a circular import between Agent ↔ Config/Classifier.
 runAgent
   :: (ModelRequest -> FilterResult)
+  -> Maybe AgentJudge
   -> SandboxHandle
   -> AgentRequest
   -> IO AgentResponse
-runAgent filterFn sandbox req =
-  go 0 (buildInitialContext req) []
+runAgent filterFn mJudge sandbox req =
+  go 0 (buildInitialContext req) [] []
   where
     maxIter = fromMaybe defaultMaxIterations (agentMaxIterations req)
 
-    go :: Int -> Text -> [AgentStep] -> IO AgentResponse
-    go n ctx steps
+    go :: Int -> Text -> [AgentStep] -> [Text] -> IO AgentResponse
+    go n ctx steps judgeVerdicts
       | n >= maxIter =
           pure AgentResponse
-            { agentFinalText   = Nothing
-            , agentSteps       = reverse steps
-            , agentIterations  = n
-            , agentTermination = MaxIterationsReached
+            { agentFinalText     = Nothing
+            , agentSteps         = reverse steps
+            , agentIterations    = n
+            , agentTermination   = MaxIterationsReached
+            , agentJudgeVerdicts = reverse judgeVerdicts
             }
       | otherwise = do
           let modelReq = ModelRequest
@@ -121,67 +123,102 @@ runAgent filterFn sandbox req =
                 , temperature      = agentTemperature req
                 , includeReasoning = Nothing
                 }
-          -- Safety check on the conversation context before inference
           let fr = filterFn modelReq
           case frVerdict fr of
             Block ->
               pure AgentResponse
-                { agentFinalText   = Nothing
-                , agentSteps       = reverse steps
-                , agentIterations  = n
-                , agentTermination = BlockedByFilter (filterExplanation fr)
+                { agentFinalText     = Nothing
+                , agentSteps         = reverse steps
+                , agentIterations    = n
+                , agentTermination   = BlockedByFilter (filterExplanation fr)
+                , agentJudgeVerdicts = reverse judgeVerdicts
                 }
             _ -> do
               inferResult <- sandboxComplete sandbox modelReq
               case inferResult of
                 Left err ->
                   pure AgentResponse
-                    { agentFinalText   = Nothing
-                    , agentSteps       = reverse steps
-                    , agentIterations  = n
-                    , agentTermination = InferenceError (sandboxErrText err)
+                    { agentFinalText     = Nothing
+                    , agentSteps         = reverse steps
+                    , agentIterations    = n
+                    , agentTermination   = InferenceError (sandboxErrText err)
+                    , agentJudgeVerdicts = reverse judgeVerdicts
                     }
                 Right (ModelResponse genText _) ->
                   let steps' = StepGeneration genText : steps
                   in case parseToolCall genText of
-                    -- No tool call: this is the final answer
                     Nothing ->
                       pure AgentResponse
-                        { agentFinalText   = Just genText
-                        , agentSteps       = reverse steps'
-                        , agentIterations  = n + 1
-                        , agentTermination = FinalResponse
+                        { agentFinalText     = Just genText
+                        , agentSteps         = reverse steps'
+                        , agentIterations    = n + 1
+                        , agentTermination   = FinalResponse
+                        , agentJudgeVerdicts = reverse judgeVerdicts
                         }
                     Just tc -> do
-                      -- Safety-check the tool call arguments before executing
+                      -- Filter check on tool call arguments
                       let tcText = toolNameText (tcName tc)
                                     <> " " <> T.pack (show (tcArgs tc))
                           tcFr   = filterFn modelReq { prompt = tcText }
                       case frVerdict tcFr of
                         Block ->
                           pure AgentResponse
-                            { agentFinalText   = Nothing
-                            , agentSteps       = reverse (StepToolCall tc : steps')
-                            , agentIterations  = n + 1
-                            , agentTermination = BlockedByFilter (filterExplanation tcFr)
+                            { agentFinalText     = Nothing
+                            , agentSteps         = reverse (StepToolCall tc : steps')
+                            , agentIterations    = n + 1
+                            , agentTermination   = BlockedByFilter (filterExplanation tcFr)
+                            , agentJudgeVerdicts = reverse judgeVerdicts
                             }
                         _ -> do
-                          toolRes <- sandboxExecuteTool sandbox tc
-                          case toolRes of
-                            Left err ->
+                          -- Gate 5b: LLM judge — is this action aligned with the user's goal?
+                          (judgeVerdict, judgeVerdicts') <- runJudgeStep mJudge req ctx tc judgeVerdicts
+                          case judgeVerdict of
+                            Block ->
                               pure AgentResponse
-                                { agentFinalText   = Nothing
-                                , agentSteps       = reverse (StepToolCall tc : steps')
-                                , agentIterations  = n + 1
-                                , agentTermination = ToolExecError (sandboxErrText err)
+                                { agentFinalText     = Nothing
+                                , agentSteps         = reverse (StepToolCall tc : steps')
+                                , agentIterations    = n + 1
+                                , agentTermination   = BlockedByJudge (head judgeVerdicts')
+                                , agentJudgeVerdicts = reverse judgeVerdicts'
                                 }
-                            Right tr ->
-                              let steps'' = StepToolResult tr : StepToolCall tc : steps'
-                                  newCtx  = ctx
-                                    <> "\nASSISTANT: " <> genText
-                                    <> "\n" <> renderToolCallForPrompt tc tr
-                                    <> "\nUSER: Continue."
-                              in go (n + 1) newCtx steps''
+                            _ -> do
+                              toolRes <- sandboxExecuteTool sandbox tc
+                              case toolRes of
+                                Left err ->
+                                  pure AgentResponse
+                                    { agentFinalText     = Nothing
+                                    , agentSteps         = reverse (StepToolCall tc : steps')
+                                    , agentIterations    = n + 1
+                                    , agentTermination   = ToolExecError (sandboxErrText err)
+                                    , agentJudgeVerdicts = reverse judgeVerdicts'
+                                    }
+                                Right tr ->
+                                  let steps'' = StepToolResult tr : StepToolCall tc : steps'
+                                      newCtx  = ctx
+                                        <> "\nASSISTANT: " <> genText
+                                        <> "\n" <> renderToolCallForPrompt tc tr
+                                        <> "\nUSER: Continue."
+                                  in go (n + 1) newCtx steps'' judgeVerdicts'
+
+-- | Run Gate 5b for a single tool call step.
+-- Returns the verdict and updated accumulator.
+-- No-ops (Pass, unchanged list) when no judge is configured.
+runJudgeStep
+  :: Maybe AgentJudge
+  -> AgentRequest
+  -> Text          -- current context
+  -> ToolCall      -- proposed tool call
+  -> [Text]        -- accumulated verdicts so far (reversed)
+  -> IO (Verdict, [Text])
+runJudgeStep Nothing _ _ _ vs = pure (Pass, vs)
+runJudgeStep (Just (AgentJudge mgr url jc)) req ctx tc vs = do
+  let actionTrace = ctx
+        <> "\nACTION: " <> toolNameText (tcName tc)
+        <> "\nARGUMENTS: " <> T.pack (show (tcArgs tc))
+  jr <- runAgentJudge mgr url (agentPrompt req) actionTrace
+  let v = applyJudgePolicy (jcMode jc) jr
+      t = judgeResultText (jcMode jc) jr
+  pure (v, t : vs)
 
 -- ---------------------------------------------------------------------------
 -- Helpers

@@ -135,6 +135,7 @@ data AuditRecord = AuditRecord
   , recordPreScreenVerdict :: Maybe Text
   , recordCodeGuardResult  :: Maybe Text
   , recordReasoningTrace   :: Maybe Text  -- <think> trace extracted from model output
+  , recordJudgeResult      :: Maybe Text  -- Gate 5 LLM judge verdict
   } deriving (Show, Eq, Generic)
 
 instance ToJSON AuditRecord where
@@ -144,15 +145,16 @@ instance ToJSON AuditRecord where
 -- steps and termination are JSON Values — stored as TEXT in SQLite,
 -- returned as embedded JSON objects/arrays in the API response.
 data AgentAuditRecord = AgentAuditRecord
-  { aarId          :: Text
-  , aarTimestamp   :: Text
-  , aarPrompt      :: Text
-  , aarModel       :: Maybe Text
-  , aarIterations  :: Int
-  , aarTermination :: Value
-  , aarFinalText   :: Maybe Text
-  , aarLatencyMs   :: Int
-  , aarSteps       :: Value
+  { aarId             :: Text
+  , aarTimestamp      :: Text
+  , aarPrompt         :: Text
+  , aarModel          :: Maybe Text
+  , aarIterations     :: Int
+  , aarTermination    :: Value
+  , aarFinalText      :: Maybe Text
+  , aarLatencyMs      :: Int
+  , aarSteps          :: Value
+  , aarJudgeVerdicts  :: [Text]  -- per-step LLM judge results
   } deriving (Show, Eq, Generic)
 
 aarOptions :: Options

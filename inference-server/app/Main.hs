@@ -23,11 +23,14 @@ main = do
   putStrLn $ "  → gpu layers : " <> show (cfgGpuLayers cfg)
   putStrLn $ "  → guard model: " <> maybe "disabled" id (cfgGuardPath cfg)
   putStrLn $ "  → guard gpu  : " <> show (cfgGuardGpuLayers cfg)
+  putStrLn $ "  → judge model: " <> maybe "disabled (falls back to main model)" id (cfgJudgePath cfg)
+  putStrLn $ "  → judge gpu  : " <> show (cfgJudgeGpuLayers cfg)
 
   withModel (cfgModelPath cfg) (cfgNCtx cfg) (cfgGpuLayers cfg) $ \model ->
-    withOptionalGuard cfg $ \mGuard -> do
-      putStrLn "Model(s) loaded — ready"
-      run (cfgPort cfg) (makeApp model mGuard)
+    withOptionalGuard cfg $ \mGuard ->
+      withOptionalJudge cfg $ \mJudge -> do
+        putStrLn "Model(s) loaded — ready"
+        run (cfgPort cfg) (makeApp model mGuard mJudge)
 
   c_guardian_llama_cleanup
 
@@ -37,5 +40,15 @@ withOptionalGuard cfg k = case cfgGuardPath cfg of
   Nothing   -> k Nothing
   Just path -> bracket
     (loadModel path (cfgGuardNCtx cfg) (cfgGuardGpuLayers cfg))
+    freeModel
+    (k . Just)
+
+-- | Load the judge model if configured, otherwise pass Nothing.
+-- When Nothing, /judge falls back to the main model.
+withOptionalJudge :: Config -> (Maybe Model -> IO b) -> IO b
+withOptionalJudge cfg k = case cfgJudgePath cfg of
+  Nothing   -> k Nothing
+  Just path -> bracket
+    (loadModel path (cfgJudgeNCtx cfg) (cfgJudgeGpuLayers cfg))
     freeModel
     (k . Just)

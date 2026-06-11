@@ -8,14 +8,14 @@ module Proxy.Audit
   ) where
 
 import           Control.Exception           (SomeException, catch)
-import           Data.Aeson                  (Value (..), decode, encode)
+import           Data.Aeson                  (Value (..), decode, encode, toJSON)
 import qualified Data.ByteString.Lazy        as LBS
+import           Data.Maybe                  (fromMaybe)
 import           Data.Text                   (Text)
 import qualified Data.Text.Encoding          as TE
 import           Database.SQLite.Simple      (Connection, FromRow (..), Only (..),
                                               Query, execute, execute_, field,
                                               open, query, (:.)(..))
-
 
 import           Proxy.Types                 (AgentAuditRecord (..), AuditRecord (..))
 
@@ -42,6 +42,7 @@ initDb path = do
     \, pre_screen_verdict  TEXT                \
     \, code_guard_result   TEXT                \
     \, reasoning_trace     TEXT                \
+    \, judge_result        TEXT                \
     \)"
   execute_ conn
     "CREATE TABLE IF NOT EXISTS agent_runs \
@@ -54,6 +55,7 @@ initDb path = do
     \, final_text      TEXT                \
     \, latency_ms      INTEGER NOT NULL    \
     \, steps           TEXT    NOT NULL    \
+    \, judge_verdicts  TEXT                \
     \)"
   addColumn conn "audit_log" "filter_verdict TEXT"
   addColumn conn "audit_log" "filter_rule_id TEXT"
@@ -61,6 +63,8 @@ initDb path = do
   addColumn conn "audit_log" "pre_screen_verdict TEXT"
   addColumn conn "audit_log" "code_guard_result TEXT"
   addColumn conn "audit_log" "reasoning_trace TEXT"
+  addColumn conn "audit_log" "judge_result TEXT"
+  addColumn conn "agent_runs" "judge_verdicts TEXT"
   pure conn
 
 addColumn :: Connection -> Query -> Query -> IO ()
@@ -77,7 +81,7 @@ instance FromRow AuditRecord where
     AuditRecord
       <$> field <*> field <*> field <*> field
       <*> field <*> field <*> field <*> field
-      <*> field <*> field <*> field <*> field
+      <*> field <*> field <*> field <*> field <*> field
       <*> field <*> field
 
 insertAuditRecord :: Connection -> AuditRecord -> IO ()
@@ -86,13 +90,14 @@ insertAuditRecord conn r =
     "INSERT INTO audit_log \
     \(id, timestamp, prompt, model, max_tokens, temperature, response, latency_ms, \
     \filter_verdict, filter_rule_id, screening_result, pre_screen_verdict, \
-    \code_guard_result, reasoning_trace) \
-    \VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    \code_guard_result, reasoning_trace, judge_result) \
+    \VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     ( ( recordId r, recordTimestamp r, recordPrompt r, recordModel r
       , recordMaxTokens r, recordTemperature r, recordResponse r
       , recordLatencyMs r, recordFilterVerdict r, recordFilterRuleId r
       ) :. ( recordScreeningResult r, recordPreScreenVerdict r
-           , recordCodeGuardResult r, recordReasoningTrace r )
+           , recordCodeGuardResult r, recordReasoningTrace r
+           , recordJudgeResult r )
     )
 
 queryAuditRecords :: Connection -> Int -> IO [AuditRecord]
@@ -100,7 +105,7 @@ queryAuditRecords conn limit =
   query conn
     "SELECT id, timestamp, prompt, model, max_tokens, temperature, response, \
     \latency_ms, filter_verdict, filter_rule_id, screening_result, pre_screen_verdict, \
-    \code_guard_result, reasoning_trace \
+    \code_guard_result, reasoning_trace, judge_result \
     \FROM audit_log ORDER BY timestamp DESC LIMIT ?"
     (Only limit)
 
@@ -110,33 +115,36 @@ queryAuditRecords conn limit =
 
 instance FromRow AgentAuditRecord where
   fromRow = do
-    id'   <- field
-    ts    <- field
-    p     <- field
-    m     <- field
-    i     <- field
-    t     <- field  -- TEXT in DB, decode to Value
-    ft    <- field
-    lm    <- field
-    s     <- field  -- TEXT in DB, decode to Value
+    id'  <- field
+    ts   <- field
+    p    <- field
+    m    <- field
+    i    <- field
+    t    <- field   -- TEXT → Value
+    ft   <- field
+    lm   <- field
+    s    <- field   -- TEXT → Value
+    jv   <- field   -- Maybe Text (NULL for old rows)
     pure AgentAuditRecord
-      { aarId          = id'
-      , aarTimestamp   = ts
-      , aarPrompt      = p
-      , aarModel       = m
-      , aarIterations  = i
-      , aarTermination = decodeJsonText t
-      , aarFinalText   = ft
-      , aarLatencyMs   = lm
-      , aarSteps       = decodeJsonText s
+      { aarId            = id'
+      , aarTimestamp     = ts
+      , aarPrompt        = p
+      , aarModel         = m
+      , aarIterations    = i
+      , aarTermination   = decodeJsonText t
+      , aarFinalText     = ft
+      , aarLatencyMs     = lm
+      , aarSteps         = decodeJsonText s
+      , aarJudgeVerdicts = decodeJsonTextList jv
       }
 
 insertAgentAuditRecord :: Connection -> AgentAuditRecord -> IO ()
 insertAgentAuditRecord conn r =
   execute conn
     "INSERT INTO agent_runs \
-    \(id, timestamp, prompt, model, iterations, termination, final_text, latency_ms, steps) \
-    \VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    \(id, timestamp, prompt, model, iterations, termination, final_text, latency_ms, \
+    \steps, judge_verdicts) \
+    \VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     ( aarId r
     , aarTimestamp r
     , aarPrompt r
@@ -146,12 +154,14 @@ insertAgentAuditRecord conn r =
     , aarFinalText r
     , aarLatencyMs r
     , encodeJsonText (aarSteps r)
+    , encodeJsonText (toJSON (aarJudgeVerdicts r))
     )
 
 queryAgentAuditRecords :: Connection -> Int -> IO [AgentAuditRecord]
 queryAgentAuditRecords conn limit =
   query conn
-    "SELECT id, timestamp, prompt, model, iterations, termination, final_text, latency_ms, steps \
+    "SELECT id, timestamp, prompt, model, iterations, termination, final_text, \
+    \latency_ms, steps, judge_verdicts \
     \FROM agent_runs ORDER BY timestamp DESC LIMIT ?"
     (Only limit)
 
@@ -167,3 +177,8 @@ decodeJsonText t =
   case decode (LBS.fromStrict (TE.encodeUtf8 t)) of
     Just v  -> v
     Nothing -> Null
+
+decodeJsonTextList :: Maybe Text -> [Text]
+decodeJsonTextList Nothing  = []
+decodeJsonTextList (Just t) =
+  fromMaybe [] $ decode (LBS.fromStrict (TE.encodeUtf8 t))

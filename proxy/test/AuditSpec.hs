@@ -27,6 +27,7 @@ record rid ts =
     , recordPreScreenVerdict = Nothing
     , recordCodeGuardResult  = Nothing
     , recordReasoningTrace   = Nothing
+    , recordJudgeResult      = Nothing
     }
 
 spec :: Spec
@@ -189,9 +190,10 @@ agentRecord rid ts = AgentAuditRecord
   , aarModel       = Nothing
   , aarIterations  = 2
   , aarTermination = object ["reason" .= ("final_response" :: Text)]
-  , aarFinalText   = Just "The answer is 4."
-  , aarLatencyMs   = 500
-  , aarSteps       = toJSON ([] :: [Value])
+  , aarFinalText      = Just "The answer is 4."
+  , aarLatencyMs      = 500
+  , aarSteps          = toJSON ([] :: [Value])
+  , aarJudgeVerdicts  = []
   }
 
 agentAuditSpec :: Spec

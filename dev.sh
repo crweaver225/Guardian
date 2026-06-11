@@ -8,6 +8,7 @@
 # Environment (can also be set in .env in the project root):
 #   MODEL_PATH                path to generation model GGUF (required)
 #   GUARD_MODEL_PATH          path to LLaMA Guard GGUF     (optional, enables screening)
+#   JUDGE_MODEL_PATH          path to LLM judge GGUF       (optional, enables Gate 5 alignment judge)
 #   PROMPTGUARD_MODEL_PATH    path to PromptGuard 2 ONNX   (optional, enables pre-screening)
 #   PROMPTGUARD_TOKENIZER_PATH path to PromptGuard tokenizer.json (required when model set)
 #   INFERENCE_PORT            default 8001
@@ -15,8 +16,10 @@
 #   PROMPTGUARD_PORT          default 8003
 #   N_CTX                     generation model context size, default 2048
 #   GUARD_N_CTX               guard model context size,      default 4096
+#   JUDGE_N_CTX               judge model context size,      default 2048
 #   N_GPU_LAYERS              GPU layers for main model     (auto-detected if unset)
 #   GUARD_GPU_LAYERS          GPU layers for guard model    (default 0 — CPU)
+#   JUDGE_GPU_LAYERS          GPU layers for judge model    (default 0 — CPU)
 
 set -euo pipefail
 
@@ -45,6 +48,7 @@ FFI_LIB_DIR="${FFI_LIB_DIR:-$SCRIPT_DIR/core-ffi/install/lib}"
 ONNX_LIB_DIR="${ONNX_LIB_DIR:-$SCRIPT_DIR/core-onnx/install/lib}"
 MODEL_PATH="${MODEL_PATH:-$SCRIPT_DIR/models/phi3.gguf}"
 GUARD_MODEL_PATH="${GUARD_MODEL_PATH:-}"
+JUDGE_MODEL_PATH="${JUDGE_MODEL_PATH:-}"
 PROMPTGUARD_MODEL_PATH="${PROMPTGUARD_MODEL_PATH:-}"
 PROMPTGUARD_TOKENIZER_PATH="${PROMPTGUARD_TOKENIZER_PATH:-}"
 INFERENCE_PORT="${INFERENCE_PORT:-8001}"
@@ -53,6 +57,8 @@ PROMPTGUARD_PORT="${PROMPTGUARD_PORT:-8003}"
 N_CTX="${N_CTX:-2048}"
 GUARD_N_CTX="${GUARD_N_CTX:-4096}"
 GUARD_GPU_LAYERS="${GUARD_GPU_LAYERS:-0}"
+JUDGE_N_CTX="${JUDGE_N_CTX:-2048}"
+JUDGE_GPU_LAYERS="${JUDGE_GPU_LAYERS:-0}"
 LOG_DIR="$SCRIPT_DIR/logs"
 PID_FILE="$SCRIPT_DIR/.guardian_pids"
 
@@ -143,6 +149,14 @@ else
   warn "Guard model: disabled (set GUARD_MODEL_PATH to enable screening)"
 fi
 
+if [[ -n "$JUDGE_MODEL_PATH" ]]; then
+  [[ -f "$JUDGE_MODEL_PATH" ]] \
+    || fail "Judge model not found: $JUDGE_MODEL_PATH"
+  ok "Judge model: $(basename "$JUDGE_MODEL_PATH")"
+else
+  warn "Judge model: disabled (set JUDGE_MODEL_PATH for independent Gate 5 judging)"
+fi
+
 if [[ -n "$PROMPTGUARD_MODEL_PATH" ]]; then
   [[ -f "$PROMPTGUARD_MODEL_PATH" ]] \
     || fail "PromptGuard model not found: $PROMPTGUARD_MODEL_PATH"
@@ -167,8 +181,9 @@ echo "  log → $LOG_DIR/inference.log"
 (
   cd "$SCRIPT_DIR/inference-server"
   export LD_LIBRARY_PATH="$FFI_LIB_DIR"
-  export MODEL_PATH GUARD_MODEL_PATH N_CTX GUARD_N_CTX INFERENCE_PORT \
-         N_GPU_LAYERS GUARD_GPU_LAYERS
+  export MODEL_PATH GUARD_MODEL_PATH JUDGE_MODEL_PATH \
+         N_CTX GUARD_N_CTX JUDGE_N_CTX INFERENCE_PORT \
+         N_GPU_LAYERS GUARD_GPU_LAYERS JUDGE_GPU_LAYERS
   exec stack exec guardian-inference
 ) > "$LOG_DIR/inference.log" 2>&1 &
 

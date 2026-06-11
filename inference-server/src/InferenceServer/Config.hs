@@ -8,25 +8,32 @@ import           System.Environment (lookupEnv)
 import           Text.Read          (readMaybe)
 
 data Config = Config
-  { cfgPort          :: Int
-  , cfgModelPath     :: FilePath
-  , cfgNCtx          :: Int
-  , cfgGpuLayers     :: Int        -- N_GPU_LAYERS,       default 0 (CPU)
-  , cfgGuardPath     :: Maybe FilePath
-  , cfgGuardNCtx     :: Int
-  , cfgGuardGpuLayers :: Int       -- GUARD_GPU_LAYERS,   default 0 (CPU)
+  { cfgPort           :: Int
+  , cfgModelPath      :: FilePath
+  , cfgNCtx           :: Int
+  , cfgGpuLayers      :: Int        -- N_GPU_LAYERS,       default 0 (CPU)
+  , cfgGuardPath      :: Maybe FilePath
+  , cfgGuardNCtx      :: Int
+  , cfgGuardGpuLayers :: Int        -- GUARD_GPU_LAYERS,   default 0 (CPU)
+  , cfgJudgePath      :: Maybe FilePath
+  , cfgJudgeNCtx      :: Int
+  , cfgJudgeGpuLayers :: Int        -- JUDGE_GPU_LAYERS,   default 0 (CPU)
   } deriving (Show)
 
 loadConfig :: IO Config
 loadConfig = do
-  port          <- fromMaybe 8001 . (>>= readMaybe) <$> lookupEnv "INFERENCE_PORT"
-  path          <- fromMaybe ""   <$> lookupEnv "MODEL_PATH"
-  nCtx          <- fromMaybe 2048 . (>>= readMaybe) <$> lookupEnv "N_CTX"
-  gpuLayers     <- fromMaybe 0    . (>>= readMaybe) <$> lookupEnv "N_GPU_LAYERS"
-  guardPathRaw  <- lookupEnv "GUARD_MODEL_PATH"
-  let guardPath = guardPathRaw >>= \p -> if null p then Nothing else Just p
-  guardNCtx     <- fromMaybe 2048 . (>>= readMaybe) <$> lookupEnv "GUARD_N_CTX"
-  guardGpuLayers <- fromMaybe 0   . (>>= readMaybe) <$> lookupEnv "GUARD_GPU_LAYERS"
+  port           <- fromMaybe 8001 . (>>= readMaybe) <$> lookupEnv "INFERENCE_PORT"
+  path           <- fromMaybe ""   <$> lookupEnv "MODEL_PATH"
+  nCtx           <- fromMaybe 2048 . (>>= readMaybe) <$> lookupEnv "N_CTX"
+  gpuLayers      <- fromMaybe 0    . (>>= readMaybe) <$> lookupEnv "N_GPU_LAYERS"
+  guardPathRaw   <- lookupEnv "GUARD_MODEL_PATH"
+  let guardPath  = guardPathRaw >>= \p -> if null p then Nothing else Just p
+  guardNCtx      <- fromMaybe 2048 . (>>= readMaybe) <$> lookupEnv "GUARD_N_CTX"
+  guardGpuLayers <- fromMaybe 0    . (>>= readMaybe) <$> lookupEnv "GUARD_GPU_LAYERS"
+  judgePathRaw   <- lookupEnv "JUDGE_MODEL_PATH"
+  let judgePath  = judgePathRaw >>= \p -> if null p then Nothing else Just p
+  judgeNCtx      <- fromMaybe 2048 . (>>= readMaybe) <$> lookupEnv "JUDGE_N_CTX"
+  judgeGpuLayers <- fromMaybe 0    . (>>= readMaybe) <$> lookupEnv "JUDGE_GPU_LAYERS"
   pure Config
     { cfgPort           = port
     , cfgModelPath      = path
@@ -35,4 +42,7 @@ loadConfig = do
     , cfgGuardPath      = guardPath
     , cfgGuardNCtx      = guardNCtx
     , cfgGuardGpuLayers = guardGpuLayers
+    , cfgJudgePath      = judgePath
+    , cfgJudgeNCtx      = judgeNCtx
+    , cfgJudgeGpuLayers = judgeGpuLayers
     }

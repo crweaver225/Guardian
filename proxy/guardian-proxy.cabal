@@ -15,6 +15,7 @@ library
     Proxy.Config
     Proxy.Filter
     Proxy.HealthCheck
+    Proxy.LLMJudge
     Proxy.PreScreen
     Proxy.ReasoningParser
     Proxy.Sandbox
@@ -72,6 +73,7 @@ test-suite guardian-proxy-test
     CodeGuardSpec
     FilterSpec
     HealthCheckSpec
+    LLMJudgeSpec
     PreScreenSpec
     ReasoningParserSpec
     ScreenSpec

@@ -39,10 +39,13 @@ import           Proxy.Classifier           (scorePrompt)
 import           Proxy.CodeGuard            (CodeGuardConfig (..), CodeGuardResult (..),
                                              applyCodeGuardPolicy, codeGuardResultText,
                                              runCodeGuard)
-import           Proxy.Config               (ClassifierConfig (..), Config (..), cfgChatTemplate)
+import           Proxy.Config               (ClassifierConfig (..), Config (..))
 import           Proxy.Filter               (runFilters)
 import           Proxy.HealthCheck          (HealthCheckConfig (..), HealthStatus (..),
                                              startHealthCheck)
+import           Proxy.LLMJudge             (AgentJudge (..), JudgeConfig (..),
+                                             JudgeResult (..), applyJudgePolicy,
+                                             judgeResultText, runReasoningJudge)
 import           Proxy.PreScreen            (PreScreenConfig (..), PreScreenResult (..),
                                              PreScreener, applyPreScreeningPolicy,
                                              preScreenVerdictText)
@@ -67,7 +70,6 @@ type ProxyAPI
 
 makeApp :: Config -> Connection -> Manager -> Maybe Screener -> Maybe PreScreener -> IO Application
 makeApp cfg conn mgr mScreener mPreScreener = do
-  -- Start health-check background thread for inference server
   inferStatus <- newTVarIO Healthy
   void $ startHealthCheck
     HealthCheckConfig
@@ -76,7 +78,6 @@ makeApp cfg conn mgr mScreener mPreScreener = do
       }
     mgr inferStatus
 
-  -- Start health-check for tool-executor if configured
   toolStatus <- newTVarIO Healthy
   case cfgToolExecutorUrl cfg of
     Nothing  -> pure ()
@@ -117,7 +118,6 @@ handleAgentAudit :: Connection -> Maybe Int -> Handler [AgentAuditRecord]
 handleAgentAudit conn mlimit =
   liftIO $ queryAgentAuditRecords conn (maybe 100 (min 1000) mlimit)
 
--- | Merge two FilterResults: Block beats Warn beats Pass.
 mergeResults :: FilterResult -> FilterResult -> FilterResult
 mergeResults r1 r2 = case (frVerdict r1, frVerdict r2) of
   (Block, _) -> r1
@@ -142,12 +142,10 @@ applyFilters :: Config -> ModelRequest -> FilterResult
 applyFilters cfg req =
   mergeResults (classifierResult cfg req) (runFilters (cfgFilterRules cfg) req)
 
--- | Run the screener if provided; errors are swallowed (fail-safe = pass).
 runScreener :: Maybe Screener -> Text -> Text -> IO (Maybe ScreeningResult)
 runScreener Nothing       _          _        = pure Nothing
 runScreener (Just screen) promptText respText = screen promptText respText
 
--- | Run the pre-screener if provided; errors are swallowed (fail-safe = benign).
 runPreScreener :: Maybe PreScreener -> Text -> IO (Maybe PreScreenResult)
 runPreScreener Nothing         _    = pure Nothing
 runPreScreener (Just preScreen) txt = preScreen txt
@@ -170,7 +168,7 @@ handleComplete cfg conn mgr mScreener mPreScreener inferStatus req = do
             _                    -> Pass
       case preVerdict of
         Block -> do
-          liftIO $ writeAudit conn entryId startTime req Nothing Nothing Nothing mPreScreen Nothing Nothing
+          liftIO $ writeAudit conn entryId startTime req Nothing Nothing Nothing mPreScreen Nothing Nothing Nothing
           throwError err403
             { errBody = encode $ object
                 [ "reason"  .= ("prompt_blocked_by_prescreener" :: Text)
@@ -182,7 +180,7 @@ handleComplete cfg conn mgr mScreener mPreScreener inferStatus req = do
           let filterResult = applyFilters cfg req
           case frVerdict filterResult of
             Block -> do
-              liftIO $ writeAudit conn entryId startTime req Nothing (Just filterResult) Nothing mPreScreen Nothing Nothing
+              liftIO $ writeAudit conn entryId startTime req Nothing (Just filterResult) Nothing mPreScreen Nothing Nothing Nothing
               throwError err403
                 { errBody = encode $ object
                     [ "rule_id"     .= frRuleId filterResult
@@ -193,44 +191,60 @@ handleComplete cfg conn mgr mScreener mPreScreener inferStatus req = do
               result <- liftIO $ forwardToModelServer mgr (cfgModelServer cfg) req
               case result of
                 Left err -> do
-                  liftIO $ writeAudit conn entryId startTime req Nothing (Just filterResult) Nothing mPreScreen Nothing Nothing
+                  liftIO $ writeAudit conn entryId startTime req Nothing (Just filterResult) Nothing mPreScreen Nothing Nothing Nothing
                   throwError err503 { errBody = LBS.pack err }
                 Right resp -> do
-                  -- Phase 10: extract reasoning trace from model output
                   let (mTrace, answer) = parseReasoning (responseText resp)
+                  -- Gate 5a: LLM judge on reasoning trace (only when trace exists)
+                  judgeResult <- liftIO $ case (mTrace, cfgReasoningJudge cfg) of
+                    (Just trace, Just jc) ->
+                      runReasoningJudge mgr
+                        (fromMaybe (cfgModelServer cfg) (jcModelUrl jc))
+                        trace answer
+                    _ -> pure JudgePass
+                  let judgeVerdict = case cfgReasoningJudge cfg of
+                        Just jc -> applyJudgePolicy (jcMode jc) judgeResult
+                        Nothing -> Pass
+                      mJudgeText = case (mTrace, cfgReasoningJudge cfg) of
+                        (Just _, Just jc) -> Just (judgeResultText (jcMode jc) judgeResult)
+                        _                 -> Nothing
                   -- Gate 3: LLaMA Guard post-screen (on the answer only)
                   mScreen <- liftIO $ runScreener mScreener (prompt req) answer
                   let screenVerdict = case (mScreen, cfgScreener cfg) of
                         (Just sr, Just sc) -> applyScreeningPolicy (scMode sc) sr
                         _                  -> Pass
                   -- Gate 4: CodeGuard — static analysis of generated code blocks
-                  let cgResult     = runCodeGuard answer
-                      cgVerdict    = case cfgCodeGuard cfg of
+                  let cgResult   = runCodeGuard answer
+                      cgVerdict  = case cfgCodeGuard cfg of
                         Just cgc -> applyCodeGuardPolicy (cgcMode cgc) cgResult
                         Nothing  -> Pass
-                  liftIO $ writeAudit conn entryId startTime req (Just answer) (Just filterResult) mScreen mPreScreen (Just cgResult) mTrace
-                  case screenVerdict of
+                  liftIO $ writeAudit conn entryId startTime req (Just answer) (Just filterResult) mScreen mPreScreen (Just cgResult) mTrace mJudgeText
+                  case judgeVerdict of
                     Block -> throwError err403
                       { errBody = encode $ object
-                          [ "reason"   .= ("response_blocked_by_screener" :: Text)
-                          , "category" .= (ssrCategory =<< mScreen)
-                          ]
-                      }
-                    _ -> case cgVerdict of
+                          [ "reason" .= ("response_blocked_by_reasoning_judge" :: Text) ] }
+                    _ -> case screenVerdict of
                       Block -> throwError err403
                         { errBody = encode $ object
-                            [ "reason"   .= ("response_blocked_by_codeguard" :: Text)
-                            , "finding"  .= cgrFinding cgResult
-                            , "language" .= cgrLanguage cgResult
+                            [ "reason"   .= ("response_blocked_by_screener" :: Text)
+                            , "category" .= (ssrCategory =<< mScreen)
                             ]
                         }
-                      _ -> pure ModelResponse
-                             { responseText      = answer
-                             , responseReasoning =
-                                 if includeReasoning req == Just True
-                                 then mTrace
-                                 else Nothing
-                             }
+                      _ -> case cgVerdict of
+                        Block -> throwError err403
+                          { errBody = encode $ object
+                              [ "reason"   .= ("response_blocked_by_codeguard" :: Text)
+                              , "finding"  .= cgrFinding cgResult
+                              , "language" .= cgrLanguage cgResult
+                              ]
+                          }
+                        _ -> pure ModelResponse
+                               { responseText      = answer
+                               , responseReasoning =
+                                   if includeReasoning req == Just True
+                                   then mTrace
+                                   else Nothing
+                               }
 
 handleCompleteStream
   :: Config -> Connection -> Manager -> Maybe Screener -> Maybe PreScreener
@@ -243,14 +257,13 @@ handleCompleteStream cfg conn mgr mScreener mPreScreener inferStatus req = do
       entryId   <- liftIO nextRandom
       startTime <- liftIO getCurrentTime
 
-      -- Gate 1: PromptGuard pre-screen (runs before stream opens — safe to block here)
       mPreScreen <- liftIO $ runPreScreener mPreScreener (prompt req)
       let preVerdict = case (mPreScreen, cfgPreScreener cfg) of
             (Just psr, Just psc) -> applyPreScreeningPolicy (pscMode psc) psr
             _                    -> Pass
       case preVerdict of
         Block -> do
-          liftIO $ writeAudit conn entryId startTime req Nothing Nothing Nothing mPreScreen Nothing Nothing
+          liftIO $ writeAudit conn entryId startTime req Nothing Nothing Nothing mPreScreen Nothing Nothing Nothing
           throwError err403
             { errBody = encode $ object
                 [ "reason"  .= ("prompt_blocked_by_prescreener" :: Text)
@@ -258,11 +271,10 @@ handleCompleteStream cfg conn mgr mScreener mPreScreener inferStatus req = do
                 ]
             }
         _ -> do
-          -- Gate 2: filter rules
           let filterResult = applyFilters cfg req
           case frVerdict filterResult of
             Block -> do
-              liftIO $ writeAudit conn entryId startTime req Nothing (Just filterResult) Nothing mPreScreen Nothing Nothing
+              liftIO $ writeAudit conn entryId startTime req Nothing (Just filterResult) Nothing mPreScreen Nothing Nothing Nothing
               throwError err403
                 { errBody = encode $ object
                     [ "rule_id"     .= frRuleId filterResult
@@ -279,7 +291,7 @@ handleCompleteStream cfg conn mgr mScreener mPreScreener inferStatus req = do
               result <- liftIO $ try @SomeException (responseOpen httpReq mgr)
               case result of
                 Left _ -> do
-                  liftIO $ writeAudit conn entryId startTime req Nothing (Just filterResult) Nothing mPreScreen Nothing Nothing
+                  liftIO $ writeAudit conn entryId startTime req Nothing (Just filterResult) Nothing mPreScreen Nothing Nothing Nothing
                   throwError err503 { errBody = "Model server unreachable" }
                 Right resp -> do
                   chan     <- liftIO newChan
@@ -290,10 +302,17 @@ handleCompleteStream cfg conn mgr mScreener mPreScreener inferStatus req = do
                       writeChan chan Nothing
                       responseClose resp
                       st <- readIORef stateRef
-                      let cgr            = fromMaybe (runCodeGuard (ssFullBuf st)) (ssCgResult st)
-                          (mTrace, _)    = parseReasoning (ssFullBuf st)
+                      let cgr              = fromMaybe (runCodeGuard (ssFullBuf st)) (ssCgResult st)
+                          (mTrace, answer) = parseReasoning (ssFullBuf st)
+                      mJudgeText <- case (mTrace, cfgReasoningJudge cfg) of
+                        (Just trace, Just jc) -> do
+                          jr <- runReasoningJudge mgr
+                                  (fromMaybe (cfgModelServer cfg) (jcModelUrl jc))
+                                  trace answer
+                          pure (Just (judgeResultText (jcMode jc) jr))
+                        _ -> pure Nothing
                       writeAudit conn entryId startTime req (Just (ssFullBuf st)) (Just filterResult)
-                                 (ssScreenResult st) mPreScreen (Just cgr) mTrace
+                                 (ssScreenResult st) mPreScreen (Just cgr) mTrace mJudgeText
                   return (chanSource chan)
 
 handleReason
@@ -328,36 +347,35 @@ handleAgent cfg conn mgr inferStatus toolStatus req = do
           Healthy  -> do
             entryId   <- liftIO nextRandom
             startTime <- liftIO getCurrentTime
-            let sandbox = mkSandbox mgr (cfgModelServer cfg) toolUrl
-            resp <- liftIO $ runAgent (applyFilters cfg) sandbox req
+            let sandbox  = mkSandbox mgr (cfgModelServer cfg) toolUrl
+                mJudge   = cfgAgentJudge cfg <&> \jc ->
+                  AgentJudge mgr (fromMaybe (cfgModelServer cfg) (jcModelUrl jc)) jc
+            resp <- liftIO $ runAgent (applyFilters cfg) mJudge sandbox req
             liftIO $ writeAgentAudit conn entryId startTime req resp
             pure resp
 
 -- ---------------------------------------------------------------------------
--- Streaming state machine (Phase 9)
+-- Streaming state machine
 -- ---------------------------------------------------------------------------
 
--- | Accumulator threaded through the streaming token loop.
 data StreamState = StreamState
-  { ssFullBuf      :: !Text              -- all text received from upstream
-  , ssLineBuf      :: !Text              -- partial current line (since last \n)
-  , ssInBlock      :: !Bool              -- inside a ``` fence
-  , ssBlockLang    :: !Text              -- language tag of the open block
-  , ssBlockText    :: !Text              -- lines accumulated inside current block
-  , ssTerminated   :: !Bool              -- True once a gate fires mid-stream
-  , ssScreenResult :: Maybe ScreeningResult  -- set when LLaMA Guard runs
-  , ssCgResult     :: Maybe CodeGuardResult  -- set when CodeGuard fires mid-stream
-  , ssTokenCount   :: !Int              -- count of non-done tokens received
+  { ssFullBuf      :: !Text
+  , ssLineBuf      :: !Text
+  , ssInBlock      :: !Bool
+  , ssBlockLang    :: !Text
+  , ssBlockText    :: !Text
+  , ssTerminated   :: !Bool
+  , ssScreenResult :: Maybe ScreeningResult
+  , ssCgResult     :: Maybe CodeGuardResult
+  , ssTokenCount   :: !Int
   }
 
 initStreamState :: StreamState
 initStreamState = StreamState mempty mempty False mempty mempty False Nothing Nothing 0
 
--- | How many tokens between bag-of-words heuristic checks.
 streamCheckInterval :: Int
 streamCheckInterval = 10
 
--- | Detect an opening code fence; returns the language tag.
 detectFenceOpen :: Text -> Maybe Text
 detectFenceOpen l =
   let s = T.strip l
@@ -368,9 +386,6 @@ detectFenceOpen l =
 detectFenceClose :: Text -> Bool
 detectFenceClose l = T.strip l == "```"
 
--- | Process one complete line (no trailing newline) against code-block state.
--- When a closing fence is detected, CodeGuard runs on the accumulated block.
--- Returns updated state and optionally an error token to inject.
 processLine :: Config -> Text -> StreamState -> (StreamState, Maybe StreamToken)
 processLine cfg line st
   | ssTerminated st = (st, Nothing)
@@ -393,7 +408,6 @@ processLine cfg line st
   | otherwise =
       (st { ssBlockText = ssBlockText st <> line <> "\n" }, Nothing)
 
--- | Feed new text into the state, processing all complete lines.
 feedText :: Config -> Text -> StreamState -> (StreamState, Maybe StreamToken)
 feedText cfg newText st0 =
   let st1 = st0 { ssFullBuf = ssFullBuf st0 <> newText
@@ -411,16 +425,12 @@ processLines cfg st =
            Just err -> (st'', Just err)
            Nothing  -> processLines cfg st''
 
--- | Every `streamCheckInterval` tokens: score the accumulated text with the
--- bag-of-words classifier. If the score meets the configured trigger threshold,
--- run LLaMA Guard on the partial text. Terminate on an unsafe verdict.
--- This is a fast heuristic first-pass; LLaMA Guard is the confirming gate.
 runStreamHeuristicCheck
   :: IORef StreamState
   -> Chan (Maybe StreamToken)
   -> Config
   -> Maybe Screener
-  -> Text        -- original prompt
+  -> Text
   -> IO ()
 runStreamHeuristicCheck stRef chan cfg mScreener promptText = do
   st <- readIORef stRef
@@ -444,16 +454,13 @@ runStreamHeuristicCheck stRef chan cfg mScreener promptText = do
                   writeChan chan (Just (StreamToken mempty True (Just "blocked_by_screener")))
                 _ -> return ()
 
--- | Drain NDJSON from an upstream HTTP response, running streaming safety
--- gates: CodeGuard checks each code block as it closes; LLaMA Guard runs at
--- end-of-stream. Error tokens are injected when a gate fires.
 drainStreamWithGates
   :: IORef StreamState
   -> Chan (Maybe StreamToken)
   -> IO BS.ByteString
   -> Config
   -> Maybe Screener
-  -> Text          -- original prompt (for LLaMA Guard)
+  -> Text
   -> IO ()
 drainStreamWithGates stRef chan reader cfg mScreener promptText = go BS.empty
   where
@@ -484,7 +491,6 @@ drainStreamWithGates stRef chan reader cfg mScreener promptText = go BS.empty
       unless (ssTerminated st) $
         if tokenDone token
           then do
-            -- End of stream: Gate 3 — LLaMA Guard on the full accumulated text.
             let fullText = ssFullBuf st
             mScreen <- runScreener mScreener promptText fullText
             let screenVerdict = case (mScreen, cfgScreener cfg) of
@@ -501,7 +507,6 @@ drainStreamWithGates stRef chan reader cfg mScreener promptText = go BS.empty
                   Nothing -> return ()
                 writeChan chan (Just token)
           else do
-            -- Non-done token: Gate 4 — CodeGuard at code block boundaries.
             let (newSt, mErr) = feedText cfg (tokenContent token) st
                 newSt'        = newSt { ssTokenCount = ssTokenCount newSt + 1 }
             writeIORef stRef newSt'
@@ -509,7 +514,6 @@ drainStreamWithGates stRef chan reader cfg mScreener promptText = go BS.empty
               Just errTok -> writeChan chan (Just errTok)
               Nothing     -> do
                 writeChan chan (Just token)
-                -- Every N tokens: bag-of-words heuristic → LLaMA Guard confirm.
                 when (ssTokenCount newSt' `mod` streamCheckInterval == 0) $
                   runStreamHeuristicCheck stRef chan cfg mScreener promptText
 
@@ -525,8 +529,9 @@ chanSource chan = SourceT $ \k -> k (step chan)
 writeAudit
   :: Connection -> UUID -> UTCTime -> ModelRequest
   -> Maybe Text -> Maybe FilterResult -> Maybe ScreeningResult
-  -> Maybe PreScreenResult -> Maybe CodeGuardResult -> Maybe Text -> IO ()
-writeAudit conn entryId startTime req mResponse mFilter mScreen mPreScreen mCodeGuard mTrace = do
+  -> Maybe PreScreenResult -> Maybe CodeGuardResult -> Maybe Text
+  -> Maybe Text -> IO ()
+writeAudit conn entryId startTime req mResponse mFilter mScreen mPreScreen mCodeGuard mTrace mJudgeResult = do
   endTime <- getCurrentTime
   let latencyMs      = round (realToFrac (diffUTCTime endTime startTime) * 1000 :: Double)
       ts             = T.pack $ formatTime defaultTimeLocale "%Y-%m-%dT%H:%M:%S%QZ" startTime
@@ -550,6 +555,7 @@ writeAudit conn entryId startTime req mResponse mFilter mScreen mPreScreen mCode
     , recordPreScreenVerdict = preScreenText
     , recordCodeGuardResult  = cgText
     , recordReasoningTrace   = mTrace
+    , recordJudgeResult      = mJudgeResult
     }
 
 writeAgentAudit :: Connection -> UUID -> UTCTime -> AgentRequest -> AgentResponse -> IO ()
@@ -558,15 +564,16 @@ writeAgentAudit conn entryId startTime req resp = do
   let latencyMs = round (realToFrac (diffUTCTime endTime startTime) * 1000 :: Double)
       ts        = T.pack $ formatTime defaultTimeLocale "%Y-%m-%dT%H:%M:%S%QZ" startTime
   insertAgentAuditRecord conn AgentAuditRecord
-    { aarId          = toText entryId
-    , aarTimestamp   = ts
-    , aarPrompt      = agentPrompt req
-    , aarModel       = agentModel req
-    , aarIterations  = agentIterations resp
-    , aarTermination = toJSON (agentTermination resp)
-    , aarFinalText   = agentFinalText resp
-    , aarLatencyMs   = latencyMs
-    , aarSteps       = toJSON (agentSteps resp)
+    { aarId            = toText entryId
+    , aarTimestamp     = ts
+    , aarPrompt        = agentPrompt req
+    , aarModel         = agentModel req
+    , aarIterations    = agentIterations resp
+    , aarTermination   = toJSON (agentTermination resp)
+    , aarFinalText     = agentFinalText resp
+    , aarLatencyMs     = latencyMs
+    , aarSteps         = toJSON (agentSteps resp)
+    , aarJudgeVerdicts = agentJudgeVerdicts resp
     }
 
 forwardToModelServer :: Manager -> String -> ModelRequest -> IO (Either String ModelResponse)
@@ -584,3 +591,9 @@ forwardToModelServer mgr baseUrl req = do
       case eitherDecode (responseBody resp) of
         Left err -> pure (Left ("JSON decode error: " <> err))
         Right r  -> pure (Right r)
+
+-- | Functor-style map for Maybe (avoids importing Data.Functor explicitly).
+(<&>) :: Maybe a -> (a -> b) -> Maybe b
+Nothing <&> _ = Nothing
+Just x  <&> f = Just (f x)
+infixl 1 <&>

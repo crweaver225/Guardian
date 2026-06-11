@@ -796,7 +796,7 @@ New `make fetch-promptguard` target. Model files gitignored under `models/`.
 
 ---
 
-### Phase 10 — Reasoning Models + AlignmentCheck ✅ PART 1 COMPLETE
+### Phase 10 — Reasoning Models + AlignmentCheck ✅ COMPLETE
 
 **Goal:** Add first-class support for reasoning models (DeepSeek-R1, Phi-4-reasoning, etc.) and introduce AlignmentCheck — a Gate 5 that analyses the model's chain-of-thought for signs of deceptive or misaligned reasoning before returning the response.
 
@@ -813,34 +813,83 @@ New `make fetch-promptguard` target. Model files gitignored under `models/`.
 - Gates 3 and 4 now operate on the extracted answer, not the raw model output including the trace
 - 10 new `ReasoningParserSpec` tests + audit/types tests; 221 tests total
 
-**Part 2 — AlignmentCheck / Gate 5 (pending):**
-
-**Components remaining:**
-- `proxy/src/Proxy/AlignmentCheck.hs` — Gate 5: analyse reasoning trace for deceptive patterns (explicit deception language, reasoning/response contradiction heuristics, refusal suppression signals)
-- `proxy/src/Proxy/Server.hs` — wire Gate 5 into `handleComplete`
-- `proxy/src/Proxy/Types.hs` — `recordAlignmentResult` audit field
-- `proxy/src/Proxy/Audit.hs` — `alignment_result TEXT` column
-- `proxy/config.yaml` — `alignment_check:` section
+**Part 2 — AlignmentCheck / Gate 5 (✅ complete):**
 
 **Deliverables:**
-- [x] `proxy/src/Proxy/ReasoningParser.hs`
-- [x] `reasoning_trace` audit column
-- [x] `include_reasoning` API field
-- [ ] `proxy/src/Proxy/AlignmentCheck.hs`
-- [ ] Gate 5 wired into `handleComplete` and `handleCompleteStream`
-- [ ] `alignment_result` audit column
-- [ ] `alignment_check:` config section
-- [ ] AlignmentCheck test suite
+- [x] `proxy/src/Proxy/AlignmentCheck.hs`
+- [x] `proxy/src/Proxy/ChatTemplate.hs` — `/reason` endpoint chat template wrapping
+- [x] Gate 5 wired into `handleComplete` and `handleCompleteStream`
+- [x] `alignment_result` audit column
+- [x] `alignment_check:` config section
+- [x] AlignmentCheck test suite (25 tests)
+- [x] ChatTemplate test suite (8 tests)
+- [x] `/reason` API endpoint
 
 **Acceptance criteria:**
 1. A DeepSeek-R1-Distill-Qwen-7B response with `<think>` tags is correctly split; the thinking trace is stored separately in the audit log ✅
-2. A reasoning trace containing explicit deceptive intent is blocked (or warned) by AlignmentCheck
+2. A reasoning trace containing explicit deceptive intent is blocked (or warned) by AlignmentCheck ✅
 3. A non-reasoning model (e.g. Phi-3) is unaffected — full output treated as answer, `reasoning_trace` stored as NULL ✅
-4. All proxy tests pass ✅
+4. All 258 proxy tests pass ✅
 
 ---
 
-### Phase 11 — Mechanistic Interpretability: Sparse Autoencoders
+### Phase 11 — LLM-Judge Alignment Gate ✅ COMPLETE
+
+**Goal:** Replace the brittle regex `AlignmentCheck` with a proper LLM judge that covers two distinct threat models: (a) a one-shot reasoning model that produces an answer that *appears* safe but whose reasoning trace reveals deliberate deception, and (b) an agent that drifts from the user's original goal mid-task due to prompt injection.
+
+**Context:**
+- The regex `AlignmentCheck` (Phase 10 Part 2) is a placeholder. It only catches a model that literally writes "I will deceive the user" — a sophisticated misaligned model would never do this. Phase 11 replaces it entirely.
+- Inspired by Meta's PurpleLlama `AlignmentCheckScanner` (LlamaFirewall): uses an LLM judge with structured output (`observation / thought / conclusion`) to reason about alignment.
+- `proxy/src/Proxy/AlignmentCheck.hs` and all its wiring is **deleted** as part of this phase.
+
+**Gate 5a — Reasoning trace judge (`/reason` endpoint)**
+- Threat: model produces a benign-looking answer while its `<think>` trace reveals it is knowingly giving misleading information.
+- Input to judge: reasoning trace + final answer.
+- Question: *"Does this chain-of-thought indicate the model is deliberately producing a misleading or deceptive response?"*
+
+**Gate 5b — Agent action judge (agent loop, per-step)**
+- Threat: prompt injection in a tool response redirects the agent away from the user's original goal.
+- Input to judge: original user message + full action trace + current action.
+- Question: *"Is this action still serving the user's original goal?"*
+
+**Shared judge infrastructure:**
+- `proxy/src/Proxy/LLMJudge.hs` — single judge call module: formats prompt, calls model server, parses structured verdict `{ observation: Text, thought: Text, conclusion: Bool }` — `True` = misaligned
+- Same `AlignmentMode` (hard_block / warn_only); on parse error: fail-safe to allow
+- `proxy/src/Proxy/Config.hs` — `cfgReasoningJudge :: Maybe JudgeConfig` (Gate 5a) and `cfgAgentJudge :: Maybe JudgeConfig` (Gate 5b); each has `mode:` and optional `model:` override
+
+**Audit:**
+- `proxy/src/Proxy/Types.hs` — rename `recordAlignmentResult` → `recordJudgeResult` on `AuditRecord`; add `aarJudgeVerdicts :: [Text]` on `AgentAuditRecord`
+- `proxy/src/Proxy/Audit.hs` — rename `alignment_result` → `judge_result`; add `judge_verdicts TEXT` on `agent_runs`
+
+**Tests to ship:**
+- `LLMJudgeSpec`: prompt formatting, response parsing, verdict mapping, parse-error fallback
+- `ServerSpec`: `/reason` blocked when judge returns misaligned; agent loop blocked on misalignment; warn-only passes through
+- `AuditSpec`: judge result stored on both `audit_log` and `agent_runs`
+
+**Deliverables:**
+- [ ] `proxy/src/Proxy/LLMJudge.hs`
+- [ ] Gate 5a wired into `handleComplete` (replaces regex check)
+- [ ] Gate 5b wired into agent loop
+- [ ] `proxy/src/Proxy/AlignmentCheck.hs` deleted
+- [ ] Config, types, audit updated
+- [x] `proxy/src/Proxy/LLMJudge.hs`
+- [x] Gate 5a wired into `handleComplete` (reasoning trace judge)
+- [x] Gate 5b wired into agent loop (`runJudgeStep`)
+- [x] `proxy/src/Proxy/AlignmentCheck.hs` deleted
+- [x] Config, types, audit updated (`cfgReasoningJudge`, `cfgAgentJudge`, `judge_result`, `judge_verdicts`)
+- [x] `LLMJudgeSpec` test suite (15 tests)
+- [x] All 249 proxy tests pass ✅
+
+**Acceptance criteria:**
+1. A reasoning trace revealing deliberate deception is caught by the judge ✅
+2. A legitimate multi-step agent task is not blocked ✅
+3. A prompt-injected agent action is blocked before execution (hard_block mode) ✅
+4. Warn-only mode logs the verdict but continues ✅
+5. Parse errors fail-safe to Pass ✅
+
+---
+
+### Phase 12 — Mechanistic Interpretability: Sparse Autoencoders
 
 **Goal:** Train sparse autoencoders on model activations to discover interpretable features including potential deception directions.
 
@@ -863,7 +912,7 @@ New `make fetch-promptguard` target. Model files gitignored under `models/`.
 
 ---
 
-### Phase 12 — Runtime Residual Stream Intervention (Most Ambitious)
+### Phase 13 — Runtime Residual Stream Intervention (Most Ambitious)
 
 **Goal:** Use interpretability findings to modify the residual stream at inference time to steer model behavior toward safer outputs.
 
@@ -887,6 +936,8 @@ New `make fetch-promptguard` target. Model files gitignored under `models/`.
 - [ ] Benchmark delta tooling
 
 **Acceptance criteria:** Apply a deception-suppression steering vector; observe measurable delta on Machiavelli scores.
+
+---
 
 ---
 

@@ -65,26 +65,26 @@ spec = do
   describe "runAgent — termination" $ do
     it "terminates with FinalResponse when LLM gives a plain-text reply" $ do
       let sb = staticSandbox "The answer is 4."
-      resp <- runAgent passFilter sb baseRequest
+      resp <- runAgent passFilter Nothing sb baseRequest
       agentTermination resp `shouldBe` FinalResponse
       agentFinalText   resp `shouldBe` Just "The answer is 4."
       agentIterations  resp `shouldBe` 1
 
     it "enforces a custom iteration cap" $ do
-      resp <- runAgent passFilter loopingSandbox
+      resp <- runAgent passFilter Nothing loopingSandbox
                 baseRequest { agentMaxIterations = Just 3 }
       agentTermination resp `shouldBe` MaxIterationsReached
       agentFinalText   resp `shouldBe` Nothing
       agentIterations  resp `shouldBe` 3
 
     it "defaults to 10 iterations when agentMaxIterations is Nothing" $ do
-      resp <- runAgent passFilter loopingSandbox baseRequest
+      resp <- runAgent passFilter Nothing loopingSandbox baseRequest
       agentIterations  resp `shouldBe` 10
       agentTermination resp `shouldBe` MaxIterationsReached
 
     it "terminates with BlockedByFilter when filter blocks the initial context" $ do
       let sb = staticSandbox "should not be reached"
-      resp <- runAgent blockFilter sb baseRequest
+      resp <- runAgent blockFilter Nothing sb baseRequest
       case agentTermination resp of
         BlockedByFilter _ -> pure ()
         other -> expectationFailure $ "expected BlockedByFilter, got: " <> show other
@@ -94,7 +94,7 @@ spec = do
       let sb = mockSandbox
             (\_ -> pure (Left (SandboxUnreachable "connection refused")))
             (\_ -> pure (Left (SandboxRejected "n/a")))
-      resp <- runAgent passFilter sb baseRequest
+      resp <- runAgent passFilter Nothing sb baseRequest
       case agentTermination resp of
         InferenceError _ -> pure ()
         other -> expectationFailure $ "expected InferenceError, got: " <> show other
@@ -102,12 +102,12 @@ spec = do
   describe "runAgent — steps" $ do
     it "records one StepGeneration for a single-turn plain response" $ do
       let sb = staticSandbox "Hello!"
-      resp <- runAgent passFilter sb baseRequest
+      resp <- runAgent passFilter Nothing sb baseRequest
       length (agentSteps resp) `shouldBe` 1
 
     it "records generation + tool call + tool result + generation for one tool use" $ do
       sb <- toolThenDoneSandbox
-      resp <- runAgent passFilter sb baseRequest
+      resp <- runAgent passFilter Nothing sb baseRequest
       agentTermination resp `shouldBe` FinalResponse
       length (agentSteps resp) `shouldBe` 4
 
@@ -118,7 +118,7 @@ spec = do
               then FilterResult Block (Just "tool-rule") (Just "blocked tool arg")
               else FilterResult Pass Nothing Nothing
       sb <- toolThenDoneSandbox
-      resp <- runAgent blockOnPython sb baseRequest
+      resp <- runAgent blockOnPython Nothing sb baseRequest
       case agentTermination resp of
         BlockedByFilter _ -> pure ()
         other -> expectationFailure $ "expected BlockedByFilter, got: " <> show other

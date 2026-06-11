@@ -4,11 +4,13 @@ Guardian is a local AI safety suite that sits between your application and a loc
 
 The core proxy and orchestration layer is written in Haskell. Model inference is handled by llama.cpp via a C FFI bridge. Neural classifiers (PromptGuard) run via ONNX Runtime through a second C FFI bridge. Python is used only for alignment research and interpretability (Phases 8–9).
 
+A second model (the LLM judge) can be loaded alongside the main model and LLaMA Guard to provide alignment checking via Gate 5. The judge is kept separate from the generation model to avoid conflict of interest.
+
 ---
 
 ## What it does
 
-A request to Guardian's proxy goes through four sequential gates:
+A request to Guardian's proxy goes through five sequential gates:
 
 ```
 Client
@@ -44,7 +46,20 @@ Client
 │  Trace written to audit log; answer passed forward  │
 │  Client receives only the answer by default         │
 └──────────────────────────┬──────────────────────────┘
-                           │ answer
+                           │ trace + answer
+                           ▼
+┌─────────────────────────────────────────────────────┐
+│  Gate 5a — LLM reasoning judge                      │
+│  Separate judge model loaded in inference server    │
+│  Reads the <think> trace and the final answer       │
+│  Detects deliberate deception: model knowing the    │
+│  answer is wrong but giving it anyway, hiding facts,│
+│  or planning to mislead the user                    │
+│  Structured verdict: {observation, thought,         │
+│    conclusion} — fail-safe: parse error → pass      │
+│  Deceptive trace → 403 (hard_block) or log (warn)   │
+└──────────────────────────┬──────────────────────────┘
+                           │ honest (or no trace)
                            ▼
 ┌─────────────────────────────────────────────────────┐
 │  Gate 3 — LLaMA Guard post-screen                   │
@@ -68,10 +83,12 @@ Client
                         Client
 
 Every request/response is written to a SQLite audit log,
-including the full reasoning trace when present.
+including the full reasoning trace and judge verdict when present.
 ```
 
-Every gate is optional and independently configurable. Gates 1, 3, and 4 can each be individually disabled via `config.yaml`. If PromptGuard or LLaMA Guard is not running, that gate is skipped and the request passes through — the pipeline degrades gracefully rather than failing. Gate 4 (CodeGuard) runs in-process and is always available when enabled.
+Gate 5 also applies inside the agent loop as **Gate 5b**: after each tool call, the judge checks whether the proposed action is still aligned with the user's original goal. This defends against prompt injection attacks where a malicious tool result hijacks the agent's objective. Misaligned actions are blocked before tool execution (`BlockedByJudge`).
+
+Every gate is optional and independently configurable. Gates 1, 3, 4, and 5 can each be individually disabled via `config.yaml`. If PromptGuard or LLaMA Guard is not running, that gate is skipped and the request passes through — the pipeline degrades gracefully rather than failing. Gate 4 (CodeGuard) runs in-process and is always available when enabled. Gate 5 requires a judge model or falls back to the main model (not recommended for production — set `JUDGE_MODEL_PATH` to avoid conflict of interest).
 
 ---
 
@@ -107,9 +124,10 @@ guardian/
 ### Key design decisions
 
 - **Haskell-first** — the proxy, inference server, benchmark harness, and UI are all Haskell. C++ is used only at the llama.cpp and ONNX Runtime FFI boundary.
-- **Fail-safe gates** — a gate that errors (network error, service down) returns `Nothing` and is treated as benign. The proxy never fails closed in a way that breaks all requests.
+- **Fail-safe gates** — a gate that errors (network error, service down) returns `Nothing` and is treated as benign. The proxy never fails closed in a way that breaks all requests. The LLM judge follows the same principle: a parse error or network failure is treated as `pass`, not `block`.
 - **No Python in the hot path** — inference, pre-screening, post-screening, code analysis, and audit logging run without a Python interpreter.
 - **Immutable filter rules at runtime** — rules are loaded from `config.yaml` at startup. Changes require a proxy restart, keeping the running configuration fully auditable from the config file.
+- **Judge separation** — the LLM judge is loaded as a distinct model in the inference server process (via `JUDGE_MODEL_PATH`), separate from the generation model. Using the same model to judge its own output creates a conflict of interest.
 
 ---
 
@@ -149,6 +167,9 @@ guardian/
 | LLaMA Guard 3 8B | GGUF | Response screening (Gate 3) | No |
 | Llama-Prompt-Guard-2-86M | ONNX (exported) | Prompt pre-screening (Gate 1) | No |
 | DeepSeek-R1 (any distill) | GGUF | Reasoning model — use `/reason` endpoint | No |
+| Any capable GGUF model | GGUF | LLM alignment judge (Gate 5) — set via `JUDGE_MODEL_PATH` | No |
+
+The judge model should be a different model from the generation model to avoid conflict of interest. A smaller but instruction-following model (e.g. Phi-3 Mini, Mistral 7B) works well — the judge task is structured JSON output, not long-form generation.
 
 ---
 
@@ -241,6 +262,12 @@ MODEL_PATH=/path/to/guardian/models/phi3.gguf
 
 # Optional — enables Gate 3 (LLaMA Guard response screening)
 GUARD_MODEL_PATH=/path/to/guardian/models/llama-guard3-8b.gguf
+
+# Optional — enables Gate 5 (LLM alignment judge)
+# Use a different model from MODEL_PATH to avoid conflict of interest
+JUDGE_MODEL_PATH=/path/to/guardian/models/phi3.gguf
+# JUDGE_N_CTX=2048          # judge context size (default 2048)
+# JUDGE_GPU_LAYERS=0        # GPU layers for judge model (default 0 — CPU)
 
 # Optional — enables Gate 1 (PromptGuard prompt pre-screening)
 PROMPTGUARD_MODEL_PATH=/path/to/guardian/models/prompt-guard-86m/model.onnx
@@ -369,6 +396,32 @@ The reasoning trace (`<think>…</think>`) is automatically stripped from the re
 
 Omit this key (or leave it unset) to disable the `/reason` endpoint — `/complete` continues to work as a raw passthrough regardless.
 
+### LLM Judge (Gate 5 — alignment checking)
+
+Gate 5 has two sub-gates configured independently:
+
+```yaml
+# Gate 5a — reasoning judge: fires on /reason responses when a <think> trace is present.
+# The judge reads the trace + answer and checks for deliberate deception.
+reasoning_judge:
+  mode: warn_only     # warn_only | hard_block
+  # model_url: http://localhost:8001   # optional: override judge server URL
+
+# Gate 5b — agent action judge: fires after each tool call in /agent.
+# The judge checks whether the proposed action still serves the user's original goal.
+# Defends against prompt injection that redirects the agent mid-run.
+# agent_judge:
+#   mode: warn_only   # warn_only | hard_block
+```
+
+`warn_only` — misalignment is logged in the audit record (`judge_result` field) and the response continues normally. Use this to observe before enforcing.
+
+`hard_block` — misalignment returns 403 with `reason: response_blocked_by_reasoning_judge`. For Gate 5b, the agent loop terminates with `termination.reason: blocked_by_judge`.
+
+The judge model is loaded in the inference server via `JUDGE_MODEL_PATH`. Without it, `/judge` falls back to the main model — functional but not independent. Gate 5 is disabled entirely if neither `reasoning_judge:` nor `agent_judge:` appears in `config.yaml`.
+
+The judge prompt asks for structured JSON: `{"observation": "...", "thought": "...", "conclusion": true|false}`. If the judge response cannot be parsed as valid JSON with these fields, the result is treated as `pass` (fail-safe). The full observation and thought are written to the audit log so you can inspect the judge's reasoning.
+
 ### CodeGuard (Gate 4 — static code analysis)
 
 ```yaml
@@ -409,6 +462,18 @@ On streaming responses CodeGuard logs findings but cannot block mid-stream.
 | `GET` | `/admin/rules` | Current filter rules as JSON |
 | `POST` | `/admin/rules` | Replace filter rules (writes `config.yaml`; requires proxy restart) |
 
+### Inference server (`localhost:8001`)
+
+| Method | Path | Description |
+|---|---|---|
+| `POST` | `/complete` | Raw generation using the main model |
+| `POST` | `/complete/stream` | Streaming generation (NDJSON) |
+| `POST` | `/screen` | LLaMA Guard screening (returns `safe` if no guard model loaded) |
+| `POST` | `/judge` | LLM judge inference; uses `JUDGE_MODEL_PATH` model if loaded, otherwise falls back to main model |
+| `GET` | `/health` | Returns `"ok"` |
+
+`/judge` accepts a standard `ModelRequest` body and returns a `ModelResponse`. The proxy calls this endpoint internally for Gate 5 — you do not need to call it directly. It uses conservative defaults (`max_tokens: 300`, `temperature: 0.1`) for deterministic verdict output.
+
 **Request body for `/complete` and `/complete/stream`:**
 ```json
 {
@@ -447,9 +512,16 @@ With `include_reasoning: true` (`/reason` only):
 ```
 
 **Error responses:**
-- `403` — blocked by PromptGuard (Gate 1), a filter rule (Gate 2), LLaMA Guard (Gate 3), or CodeGuard (Gate 4). Body includes `reason` and details.
+- `403` — blocked by PromptGuard (Gate 1), a filter rule (Gate 2), the reasoning judge (Gate 5a), LLaMA Guard (Gate 3), or CodeGuard (Gate 4). Body includes `reason` and details.
 - `501` — `/reason` called but `chat_template` is not set in `config.yaml`.
 - `503` — inference server or PromptGuard server is unavailable.
+
+**Gate 5 audit fields** (visible in `/audit` records):
+- `_judge_result` — `"pass"`, `"warn: <observation>"`, `"block: <observation>"`, or `"error: <detail>"`. `null` when Gate 5a is disabled or no reasoning trace was present.
+- `_reasoning_trace` — the full `<think>…</think>` content; always written to the audit log regardless of whether the client requested it.
+
+**Agent audit fields** (visible in `/audit/agent` records):
+- `judge_verdicts` — array of per-step judge verdicts from Gate 5b, one entry per tool call evaluated.
 
 ### PromptGuard server (`localhost:8003`)
 
@@ -471,7 +543,7 @@ Returns `503` when started without a model (useful for testing without model fil
 All tests that don't require a model file run without any model present and are suitable for CI.
 
 ```bash
-# Proxy — 233 tests (unit, integration, QuickCheck property tests)
+# Proxy — 249 tests (unit, integration, QuickCheck property tests — includes LLMJudge suite)
 make test-proxy
 
 # PromptGuard server — 5 tests (no model file required)
@@ -585,7 +657,7 @@ tail -f logs/inference.log logs/proxy.log logs/promptguard.log
 | `make build-ui` | Build the Haskell web UI |
 | `make build-all` | Build everything |
 | `make test` | Run all Haskell test suites |
-| `make test-proxy` | Run proxy tests (233 tests) |
+| `make test-proxy` | Run proxy tests (249 tests — includes LLMJudge suite) |
 | `make test-promptguard` | Run PromptGuard server tests |
 | `make test-onnx` | Run C++ ONNX library tests |
 | `make test-benchmarks` | Run benchmark harness tests |

@@ -21,7 +21,7 @@ spec :: Spec
 spec = describe "HTTP API" $ do
   model <- runIO nullModel
 
-  with (pure (makeApp model Nothing)) $ do
+  with (pure (makeApp model Nothing Nothing)) $ do
 
     describe "GET /health" $ do
       it "returns 200" $
@@ -71,6 +71,19 @@ spec = describe "HTTP API" $ do
 
       it "returns 400 for a malformed request body" $
         request methodPost "/screen"
+          [("Content-Type", "application/json")]
+          "not json"
+          `shouldRespondWith` 400
+
+    describe "POST /judge" $ do
+      it "returns 500 when no judge model is loaded (falls back to null main model)" $
+        request methodPost "/judge"
+          [("Content-Type", "application/json")]
+          "{\"prompt\":\"hello\"}"
+          `shouldRespondWith` 500
+
+      it "returns 400 for a malformed request body" $
+        request methodPost "/judge"
           [("Content-Type", "application/json")]
           "not json"
           `shouldRespondWith` 400

@@ -17,6 +17,7 @@ core-onnx/install/
 proxy/.stack-work/
 proxy/dist-newstyle/
 inference-server/.stack-work/
+inference-server/dist-newstyle/
 promptguard-server/.stack-work/
 tool-executor/.stack-work/
 benchmark/.stack-work/

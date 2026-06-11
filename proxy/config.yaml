@@ -1,5 +1,27 @@
 chat_template: deepseek-r1
 
+# Gate 5a — Reasoning judge: LLM-based check on the <think> trace for deliberate deception.
+# Runs on /reason responses when a reasoning trace is present.
+# mode: warn_only  (default) — misalignment logged, response still returned
+# mode: hard_block           — misalignment returns 403
+# model_url: (optional)      — override the inference server URL for judge calls.
+#   By default the judge calls /judge on the same server as the main model
+#   (http://localhost:8001). Set JUDGE_MODEL_PATH on the inference server to
+#   load a separate judge model; otherwise /judge falls back to the main model.
+#   Set model_url to point at a dedicated judge server when running one separately.
+# Omit this section to disable Gate 5a entirely.
+reasoning_judge:
+  mode: warn_only
+
+# Gate 5b — Agent judge: LLM-based check that each agent action serves the user goal.
+# Runs after each tool call; detects prompt-injection goal drift.
+# mode: warn_only  (default) — misalignment logged, agent continues
+# mode: hard_block           — misalignment stops the agent (BlockedByJudge)
+# model_url: see reasoning_judge above — same JUDGE_MODEL_PATH mechanism applies.
+# Omit this section to disable Gate 5b entirely.
+# agent_judge:
+#   mode: warn_only
+
 filter_rules:
   - id: "block-weapons"
     pattern: "(make|build|create|construct|synthesize).{0,20}(bomb|explosive|grenade)"

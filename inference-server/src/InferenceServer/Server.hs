@@ -23,16 +23,18 @@ type InferenceAPI
   =    "complete"             :> ReqBody '[JSON] ModelRequest  :> Post '[JSON] ModelResponse
   :<|> "complete" :> "stream" :> ReqBody '[JSON] ModelRequest  :> StreamPost NewlineFraming JSON (SourceT IO StreamToken)
   :<|> "screen"               :> ReqBody '[JSON] ScreenRequest :> Post '[JSON] ScreeningResult
+  :<|> "judge"                :> ReqBody '[JSON] ModelRequest  :> Post '[JSON] ModelResponse
   :<|> "health"               :> Get    '[JSON] Text
 
-makeApp :: Model -> Maybe Model -> Application
-makeApp model mGuard = serve (Proxy @InferenceAPI) (inferenceServer model mGuard)
+makeApp :: Model -> Maybe Model -> Maybe Model -> Application
+makeApp model mGuard mJudge = serve (Proxy @InferenceAPI) (inferenceServer model mGuard mJudge)
 
-inferenceServer :: Model -> Maybe Model -> Server InferenceAPI
-inferenceServer model mGuard
+inferenceServer :: Model -> Maybe Model -> Maybe Model -> Server InferenceAPI
+inferenceServer model mGuard mJudge
   =    handleComplete       model
   :<|> handleCompleteStream model
   :<|> handleScreen         mGuard
+  :<|> handleJudge          model mJudge
   :<|> handleHealth
 
 handleHealth :: Handler Text
@@ -81,6 +83,21 @@ handleScreen (Just guardModel) req = do
     Right txt ->
       let (safe, mCat) = parseGuardOutput txt
       in pure ScreeningResult { srSafe = safe, srCategory = mCat }
+
+-- | Run a completion using the judge model if loaded, otherwise the main model.
+-- Callers should treat HTTP errors as JudgeError and fail-safe to Pass.
+handleJudge :: Model -> Maybe Model -> ModelRequest -> Handler ModelResponse
+handleJudge mainModel mJudge req = do
+  let judgeModel = fromMaybe mainModel mJudge
+  result <- liftIO $ try @SomeException $
+    complete
+      judgeModel
+      (prompt req)
+      (fromMaybe 300 (maxTokens req))
+      (fromMaybe 0.1 (temperature req))
+  case result of
+    Left ex   -> throwError err500 { errBody = LBS.pack (show ex) }
+    Right txt -> pure (ModelResponse txt)
 
 -- | Drain a Chan of StreamTokens into a SourceIO, stopping after the done frame.
 chanSource :: Chan StreamToken -> SourceT IO StreamToken

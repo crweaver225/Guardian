@@ -22,6 +22,7 @@ import           Proxy.Classifier    (Classifier, loadClassifier)
 import qualified Proxy.CodeGuard     as CG
 import           Proxy.CodeGuard     (CodeGuardConfig (..))
 import           Proxy.Filter        (FilterRule)
+import           Proxy.LLMJudge      (JudgeConfig (..), JudgeMode (..))
 import qualified Proxy.PreScreen     as PS
 import           Proxy.PreScreen     (PreScreenConfig (..))
 import qualified Proxy.Screen        as SC
@@ -36,23 +37,25 @@ data ClassifierConfig = ClassifierConfig
   , ccBlockAt       :: !Double
   , ccWarnAt        :: !Double
   , ccRuleId        :: !Text
-  , ccStreamTrigger :: !(Maybe Double)  -- Nothing = mid-stream heuristic disabled
+  , ccStreamTrigger :: !(Maybe Double)
   } deriving (Show)
 
 data Config = Config
   { cfgPort              :: Int
   , cfgModelServer       :: String
   , cfgDbPath            :: FilePath
-  , cfgConfigPath        :: FilePath         -- path to config.yaml (for admin writes)
+  , cfgConfigPath        :: FilePath
   , cfgFilterRules       :: [FilterRule]
   , cfgClassifier        :: Maybe ClassifierConfig
-  , cfgToolExecutorUrl   :: Maybe String     -- Nothing = agent mode disabled
+  , cfgToolExecutorUrl   :: Maybe String
   , cfgMaxAgentIter      :: Int
   , cfgHealthIntervalMs  :: Int
-  , cfgScreener          :: Maybe ScreenConfig      -- Nothing = post-screening disabled
-  , cfgPreScreener       :: Maybe PreScreenConfig   -- Nothing = pre-screening disabled
-  , cfgCodeGuard         :: Maybe CodeGuardConfig   -- Nothing = code-guard disabled
-  , cfgChatTemplate      :: Maybe ChatTemplate      -- Nothing = /reason endpoint disabled
+  , cfgScreener          :: Maybe ScreenConfig
+  , cfgPreScreener       :: Maybe PreScreenConfig
+  , cfgCodeGuard         :: Maybe CodeGuardConfig
+  , cfgChatTemplate      :: Maybe ChatTemplate
+  , cfgReasoningJudge    :: Maybe JudgeConfig   -- Gate 5a: reasoning trace judge
+  , cfgAgentJudge        :: Maybe JudgeConfig   -- Gate 5b: agent action judge
   } deriving (Show)
 
 -- ---------------------------------------------------------------------------
@@ -73,13 +76,15 @@ instance FromJSON AgentYaml where
       <*> o .:? "health_interval_ms" .!= 5000
 
 data FilterConfig = FilterConfig
-  { filterConfigRules       :: [FilterRule]
-  , filterConfigClassifier  :: Maybe ClassifierYaml
-  , filterConfigAgent       :: Maybe AgentYaml
-  , filterConfigScreener    :: Maybe ScreenerYaml
-  , filterConfigPreScreener :: Maybe PreScreenerYaml
-  , filterConfigCodeGuard   :: Maybe CodeGuardYaml
-  , filterConfigChatTemplate :: Maybe ChatTemplate
+  { filterConfigRules          :: [FilterRule]
+  , filterConfigClassifier     :: Maybe ClassifierYaml
+  , filterConfigAgent          :: Maybe AgentYaml
+  , filterConfigScreener       :: Maybe ScreenerYaml
+  , filterConfigPreScreener    :: Maybe PreScreenerYaml
+  , filterConfigCodeGuard      :: Maybe CodeGuardYaml
+  , filterConfigChatTemplate   :: Maybe ChatTemplate
+  , filterConfigReasoningJudge :: Maybe JudgeYaml
+  , filterConfigAgentJudge     :: Maybe JudgeYaml
   }
 
 instance FromJSON FilterConfig where
@@ -92,6 +97,8 @@ instance FromJSON FilterConfig where
       <*> o .:? "pre_screener"
       <*> o .:? "code_guard"
       <*> o .:? "chat_template"
+      <*> o .:? "reasoning_judge"
+      <*> o .:? "agent_judge"
 
 data ScreenerYaml = ScreenerYaml
   { syUrl  :: String
@@ -124,6 +131,17 @@ data CodeGuardYaml = CodeGuardYaml
 instance FromJSON CodeGuardYaml where
   parseJSON = withObject "CodeGuardYaml" $ \o ->
     CodeGuardYaml <$> o .:? "mode" .!= "hard_block"
+
+data JudgeYaml = JudgeYaml
+  { jyMode     :: Text
+  , jyModelUrl :: Maybe String
+  }
+
+instance FromJSON JudgeYaml where
+  parseJSON = withObject "JudgeYaml" $ \o ->
+    JudgeYaml
+      <$> o .:? "mode"      .!= "warn_only"
+      <*> o .:? "model_url"
 
 data ClassifierYaml = ClassifierYaml
   { cyPath           :: FilePath
@@ -158,6 +176,8 @@ loadConfig = do
       msc  = filterConfigScreener    fc >>= parseScreenerYaml
       mpsc = filterConfigPreScreener fc >>= parsePreScreenerYaml
       mcg  = filterConfigCodeGuard   fc >>= parseCodeGuardYaml
+      mrj  = filterConfigReasoningJudge fc >>= parseJudgeYaml
+      maj  = filterConfigAgentJudge     fc >>= parseJudgeYaml
   pure Config
     { cfgPort             = port
     , cfgModelServer      = modelSrv
@@ -172,14 +192,13 @@ loadConfig = do
     , cfgPreScreener      = mpsc
     , cfgCodeGuard        = mcg
     , cfgChatTemplate     = filterConfigChatTemplate fc
+    , cfgReasoningJudge   = mrj
+    , cfgAgentJudge       = maj
     }
 
--- | Read only the filter_rules from a config file.
 readFilterRules :: FilePath -> IO [FilterRule]
 readFilterRules path = filterConfigRules <$> loadFilterConfig path
 
--- | Write a new filter_rules list into an existing config file, preserving all
--- other top-level keys.  Creates the file with only filter_rules if it doesn't exist.
 writeRules :: FilePath -> [FilterRule] -> IO ()
 writeRules path rules = do
   exists <- doesFileExist path
@@ -196,13 +215,13 @@ loadFilterConfig :: FilePath -> IO FilterConfig
 loadFilterConfig path = do
   exists <- doesFileExist path
   if not exists
-    then pure (FilterConfig [] Nothing Nothing Nothing Nothing Nothing Nothing)
+    then pure (FilterConfig [] Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing)
     else do
       result <- Yaml.decodeFileEither path
       case result of
         Left err -> do
           putStrLn $ "Warning: filter config parse error: " <> Yaml.prettyPrintParseException err
-          pure (FilterConfig [] Nothing Nothing Nothing Nothing Nothing Nothing)
+          pure (FilterConfig [] Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing)
         Right fc -> pure fc
 
 parseScreenerYaml :: ScreenerYaml -> Maybe ScreenConfig
@@ -227,6 +246,14 @@ parseCodeGuardYaml cgy = Just CodeGuardConfig
   { cgcMode = case cgyMode cgy of
                 "warn_only" -> CG.WarnOnly
                 _           -> CG.HardBlock
+  }
+
+parseJudgeYaml :: JudgeYaml -> Maybe JudgeConfig
+parseJudgeYaml jy = Just JudgeConfig
+  { jcMode     = case jyMode jy of
+                   "hard_block" -> JHardBlock
+                   _            -> JWarnOnly
+  , jcModelUrl = jyModelUrl jy
   }
 
 loadClassifierConfig :: ClassifierYaml -> IO (Maybe ClassifierConfig)
