@@ -8,7 +8,10 @@ library
   exposed-modules:
     Proxy.Admin
     Proxy.Agent
+    Proxy.Analytics
     Proxy.Audit
+    Proxy.Auth
+    Proxy.AuthMiddleware
     Proxy.ChatTemplate
     Proxy.Classifier
     Proxy.CodeGuard
@@ -16,6 +19,7 @@ library
     Proxy.Filter
     Proxy.HealthCheck
     Proxy.LLMJudge
+    Proxy.Migrate
     Proxy.PreScreen
     Proxy.ReasoningParser
     Proxy.Sandbox
@@ -30,24 +34,28 @@ library
     OverloadedStrings
   ghc-options:      -Wall
   build-depends:
-      base          >= 4.18  && < 5
-    , aeson         >= 2.1   && < 2.3
-    , bytestring    >= 0.11  && < 0.13
-    , containers    >= 0.6   && < 0.8
-    , directory     >= 1.3   && < 1.4
-    , http-client   >= 0.7   && < 0.8
-    , http-types    >= 0.12  && < 0.13
-    , regex-tdfa    >= 1.3   && < 1.4
-    , servant       >= 0.20  && < 0.21
-    , servant-server >= 0.20 && < 0.21
-    , sqlite-simple >= 0.4   && < 0.5
-    , stm           >= 2.5   && < 2.6
-    , text          >= 2.0   && < 2.2
-    , time          >= 1.12  && < 1.14
-    , uuid          >= 1.3   && < 1.4
-    , wai           >= 3.2   && < 3.3
-    , warp          >= 3.3   && < 3.5
-    , yaml          >= 0.11  && < 0.12
+      base               >= 4.18  && < 5
+    , aeson              >= 2.1   && < 2.3
+    , base64-bytestring  >= 1.0   && < 1.3
+    , bytestring         >= 0.11  && < 0.13
+    , case-insensitive   >= 1.2   && < 1.3
+    , containers         >= 0.6   && < 0.8
+    , crypton            >= 0.33  && < 1.0
+    , directory          >= 1.3   && < 1.4
+    , http-client        >= 0.7   && < 0.8
+    , http-types         >= 0.12  && < 0.13
+    , memory             >= 0.18  && < 0.19
+    , regex-tdfa         >= 1.3   && < 1.4
+    , servant            >= 0.20  && < 0.21
+    , servant-server     >= 0.20  && < 0.21
+    , sqlite-simple      >= 0.4   && < 0.5
+    , stm                >= 2.5   && < 2.6
+    , text               >= 2.0   && < 2.2
+    , time               >= 1.12  && < 1.14
+    , uuid               >= 1.3   && < 1.4
+    , wai                >= 3.2   && < 3.3
+    , warp               >= 3.3   && < 3.5
+    , yaml               >= 0.11  && < 0.12
 
 executable guardian-proxy
   main-is:          Main.hs
@@ -67,7 +75,9 @@ test-suite guardian-proxy-test
   other-modules:
     AdminSpec
     AgentSpec
+    AnalyticsSpec
     AuditSpec
+    AuthSpec
     ChatSpec
     ChatTemplateSpec
     ClassifierSpec
@@ -75,6 +85,7 @@ test-suite guardian-proxy-test
     FilterSpec
     HealthCheckSpec
     LLMJudgeSpec
+    MigrateSpec
     PreScreenSpec
     ReasoningParserSpec
     ScreenSpec
@@ -88,21 +99,24 @@ test-suite guardian-proxy-test
   ghc-options:        -Wall -threaded -rtsopts -with-rtsopts=-N
   build-tool-depends: hspec-discover:hspec-discover
   build-depends:
-      base            >= 4.18  && < 5
-    , aeson           >= 2.1   && < 2.3
-    , bytestring      >= 0.11  && < 0.13
-    , containers      >= 0.6   && < 0.8
-    , directory       >= 1.3   && < 1.4
+      base               >= 4.18  && < 5
+    , aeson              >= 2.1   && < 2.3
+    , bytestring         >= 0.11  && < 0.13
+    , case-insensitive   >= 1.2   && < 1.3
+    , containers         >= 0.6   && < 0.8
+    , crypton            >= 0.33  && < 1.0
+    , directory          >= 1.3   && < 1.4
     , guardian-proxy
-    , hspec           >= 2.10  && < 3
-    , hspec-wai       >= 0.11  && < 0.12
-    , http-client     >= 0.7   && < 0.8
-    , http-types      >= 0.12  && < 0.13
-    , QuickCheck      >= 2.14  && < 2.15
-    , sqlite-simple   >= 0.4   && < 0.5
-    , stm             >= 2.5   && < 2.6
-    , temporary       >= 1.3   && < 1.4
-    , text            >= 2.0   && < 2.2
-    , wai             >= 3.2   && < 3.3
-    , wai-extra       >= 3.1   && < 3.2
-    , warp            >= 3.3   && < 3.5
+    , hspec              >= 2.10  && < 3
+    , hspec-wai          >= 0.11  && < 0.12
+    , http-client        >= 0.7   && < 0.8
+    , http-types         >= 0.12  && < 0.13
+    , QuickCheck         >= 2.14  && < 2.15
+    , servant-server     >= 0.20  && < 0.21
+    , sqlite-simple      >= 0.4   && < 0.5
+    , stm                >= 2.5   && < 2.6
+    , temporary          >= 1.3   && < 1.4
+    , text               >= 2.0   && < 2.2
+    , wai                >= 3.2   && < 3.3
+    , wai-extra          >= 3.1   && < 3.2
+    , warp               >= 3.3   && < 3.5

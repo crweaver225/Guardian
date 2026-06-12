@@ -51,6 +51,8 @@ testConfig = Config
   , cfgReasoningJudge      = Nothing
   , cfgAgentJudge          = Nothing
   , cfgDefaultSystemPrompt = Nothing
+  , cfgRequireAuth         = False
+  , cfgMaxRequestsPerUser  = Nothing
   }
 
 filteredConfig :: Config

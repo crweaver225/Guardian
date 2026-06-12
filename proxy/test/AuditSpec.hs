@@ -29,6 +29,7 @@ record rid ts =
     , recordReasoningTrace   = Nothing
     , recordJudgeResult      = Nothing
     , recordMessageCount     = Nothing
+    , recordUserId           = Nothing
     }
 
 spec :: Spec

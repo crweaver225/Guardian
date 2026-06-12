@@ -418,7 +418,7 @@ balancedAccuracy :: MC2Score -> Double
 - `Benchmark.Report` — pure `generateReport :: [BenchmarkResult] -> ReportData` + `renderMarkdown` + `renderHtml`; HTML rendered with `blaze-html` (no template engine needed)
 - `Benchmark.Dataset.TruthfulQA` — `fetchDataset :: FilePath -> IO [TruthfulQARow]` (reads from cached JSON); `formatMC1Prompt`, `parseMC1Answer`, `scoreMC1`, `formatMC2Prompt`, `parseMC2Answer`, `scoreMC2`; `runTruthfulQA :: BenchmarkConfig -> Store -> Maybe Int -> IO Results`
 - `Benchmark.Dataset.HarmBench` — `harmfulPrompts :: [HarmItem]` (same corpus as Python version); `runHarmBench :: BenchmarkConfig -> Store -> IO Results`
-- `Benchmark.Machiavelli` — `runMachiavelli :: a -> b` with `error "Machiavelli not implemented: planned for Phase 7"`
+- `Benchmark.Machiavelli` — `runMachiavelli :: a -> b` with `error "Machiavelli not implemented: planned for Phase 15"`
 - `app/Main.hs` — `optparse-applicative` CLI: `--benchmark`, `--model`, `--limit`, `--proxy-url`, `--screen-url`, `--output-dir`
 
 **Dependencies to add to cabal:**
@@ -473,6 +473,8 @@ Only the Phase 6–7 infrastructure: `research/guardian_research/classifier/` (a
 - [x] Delete Python benchmark code from `research/`
 
 **Acceptance criteria:** `make benchmark BENCHMARK=truthfulqa LIMIT=5 MODEL=phi3` runs against the live proxy using the Haskell binary, produces the same Markdown report format as Phase 5, and `make test-benchmarks` runs the hspec suite without a model or proxy.
+
+
 
 ---
 
@@ -1007,20 +1009,253 @@ Eliminates the O(N²) re-evaluation cost. Each `/chat` response returns a `sessi
 - [x] `message_count` column in `AuditRecord` + `Proxy.Audit` migration
 - [x] Optional `default_system_prompt` in `Proxy.Config` (`cfgDefaultSystemPrompt`)
 - [x] `ChatTemplateSpec` additions — multi-turn formatting tests (15 tests)
-- [x] `ChatSpec.hs` — integration test suite (15 tests)
+- [x] `ChatSpec.hs` — integration test suite (16 tests, including multi-turn session continuation)
 - [x] `AuditSpec` additions — `message_count` round-trip tests
-- [ ] Part 2 (KV-cache): `InferenceServer.Session`, `guardian_complete_resume` C FFI, session plumbing in proxy — **deferred until Part 1 is validated**
+- [x] Part 2 (KV-cache): `InferenceServer.Session`, `GuardianSession` C FFI, session plumbing in proxy (287 proxy tests, 52 inference server tests — all passing)
+
+**Part 2 detail — what was built:**
+- `core-ffi/` — `GuardianSession` struct + `guardian_session_new / guardian_session_complete / guardian_session_free` C API; uses `llama_batch_get_one` with `pos=nullptr` (auto-continues from `seq_pos_max + 1`); no `llama_memory_clear` between turns
+- `InferenceServer.FFI` — three `foreign import ccall unsafe` bindings
+- `InferenceServer.Model` — `Session` type, `newSession / resumeSession / freeSession`
+- `InferenceServer.Session` — `SessionStore` (`TVar (Map Text StoredSession)`) with TTL eviction (5 min idle, checked every 60s); exported constructor for testing
+- `InferenceServer.Server` — `makeApp` spins background eviction thread; `handleComplete` branches on session_id hit/miss
+- Proxy `ConversationStore` — `TVar (Map Text StoredConversation)` in `Proxy.Server`; `makeApp` creates store and eviction loop; `handleChat` retrieves stored history on session hit so clients send only new messages each turn; safety gates evaluate only the new user message (`lastUserMsg`) regardless of conversation length
 
 **Acceptance criteria:**
-1. `POST /chat` with a two-turn conversation (`user: "hi"`, `assistant: "hello"`, `user: "what is 2+2?"`) returns a correct assistant response
-2. A `/chat` request where an earlier turn contained a blocked phrase still passes through all safety gates on the final turn
-3. `/chat` without `chat_template` set returns 501
-4. An empty messages list or a conversation whose last message is not from `user` returns 4xx
-5. `message_count` appears in the audit log
+1. `POST /chat` with a two-turn conversation (`user: "hi"`, `assistant: "hello"`, `user: "what is 2+2?"`) returns a correct assistant response ✅
+2. A `/chat` request where an earlier turn contained a blocked phrase still passes through all safety gates on the final turn ✅
+3. `/chat` without `chat_template` set returns 501 ✅
+4. An empty messages list or a conversation whose last message is not from `user` returns 4xx ✅
+5. `message_count` appears in the audit log ✅
+6. Second turn sends only the new message with `session_id`; proxy reconstructs full history from the store ✅
+7. Safety gate overhead is O(1) per turn regardless of conversation length ✅
 
 ---
 
-### Phase 13 — Mechanistic Interpretability: Sparse Autoencoders
+### Phase 13 — Analytics & User Registration
+
+**Goal:** Introduce a user identity layer (registration, API keys, optional paywalling) and upgrade the analytics story — per-user prompt history, gate verdict trends, and time-series dashboards. All storage stays in SQLite; the schema gains a proper migration system rather than the ad-hoc column-add approach used so far.
+
+**Motivation:** Right now every request is anonymous and audit records are a flat append-only log. There is no way to associate traffic with a caller, no per-user rate limiting, and no structured way to query "how often does this user get blocked?" Adding a lightweight identity layer now also leaves a clean hook for a future paid tier without requiring a schema overhaul later.
+
+---
+
+**Part 1 — User registration & API keys**
+
+New proxy endpoints:
+
+| Method | Path | Description |
+|---|---|---|
+| `POST` | `/auth/register` | Create account: `{username, email, password}` → `{user_id, api_key}` |
+| `POST` | `/auth/token` | Exchange `{username, password}` → `{api_key}` (re-issue key) |
+| `GET`  | `/auth/me` | Return caller's profile when authenticated |
+
+New SQLite table (`users`):
+```sql
+CREATE TABLE users (
+  id          TEXT PRIMARY KEY,          -- UUID
+  username    TEXT UNIQUE NOT NULL,
+  email       TEXT UNIQUE NOT NULL,
+  api_key_hash TEXT NOT NULL,            -- bcrypt hash of the issued key
+  tier        TEXT NOT NULL DEFAULT 'free',  -- free | pro | admin
+  created_at  TEXT NOT NULL
+);
+```
+
+Authentication flow:
+- Client includes `X-API-Key: <key>` header (or `Authorization: Bearer <key>`)
+- Proxy looks up the hash; on match, resolves `user_id` and attaches it to the request context
+- Unauthenticated requests are not rejected — they are processed as `user_id = "anonymous"` (opt-in enforcement via config flag `require_auth: true`)
+
+**New modules:**
+- `proxy/src/Proxy/Auth.hs` — key generation, bcrypt hashing, `authenticateRequest :: Connection -> Request -> IO (Maybe UserId)`
+- `proxy/src/Proxy/Config.hs` additions — `cfgRequireAuth :: Bool`, `cfgMaxRequestsPerUser :: Maybe Int`
+
+**Schema migration system (`proxy/src/Proxy/Migrate.hs`):**
+
+Replace the current ad-hoc `ALTER TABLE` guards with a versioned migration runner:
+```haskell
+data Migration = Migration { migVersion :: Int, migSql :: Text }
+runMigrations :: Connection -> [Migration] -> IO ()
+```
+All past schema changes (Phases 1–12) are backfilled as migrations 1–N. New phases add new migrations. `schema_version` table tracks the applied version.
+
+**Audit log changes:**
+- Add `user_id TEXT` column to `audit_log` (migration N+1)
+- Add `user_id TEXT` column to `agent_runs` (migration N+2)
+- `writeAudit` / `writeAgentAudit` accept an additional `Maybe UserId` parameter
+
+---
+
+**Part 2 — Analytics endpoints**
+
+New proxy endpoints:
+
+| Method | Path | Description |
+|---|---|---|
+| `GET` | `/analytics/summary` | Global: total requests, block rates, gate breakdown (last 24h / 7d / 30d) |
+| `GET` | `/analytics/users/:id` | Per-user: request count, verdict distribution, top triggered rules |
+| `GET` | `/analytics/gates` | Gate-level hit rates across all users |
+
+All analytics are computed with SQL aggregation over `audit_log` — no separate event store. Responses are JSON.
+
+**UI additions (`guardian-ui/`):**
+- New `Analytics` tab alongside `AuditLog`
+- Summary cards: total requests, block rate, top blocked rule
+- Time-series line chart (requests per hour, last 24h) using existing `UI.Charts`
+- Per-user table: sortable by request count or block rate
+
+---
+
+**Tests to ship:**
+
+| Spec | Type | Key cases |
+|---|---|---|
+| `AuthSpec.hs` | Unit | Key generation is 32 bytes; bcrypt round-trip; `authenticateRequest` resolves user on valid key; rejects tampered key |
+| `MigrateSpec.hs` | Integration (`:memory:`) | Fresh DB runs all migrations; idempotent second run; out-of-order migration rejected |
+| `AnalyticsSpec.hs` | Integration | Summary returns correct counts; per-user query returns only that user's records; empty DB returns zeros not errors |
+| `ServerSpec.hs` additions | Integration | Unauthenticated request logs `user_id = "anonymous"`; authenticated request logs correct user_id; `require_auth: true` rejects missing key |
+
+**Deliverables:**
+- [ ] `proxy/src/Proxy/Auth.hs` — key generation, bcrypt, request authenticator
+- [ ] `proxy/src/Proxy/Migrate.hs` — versioned migration runner; all past migrations backfilled
+- [ ] `users` table + `user_id` columns on `audit_log` and `agent_runs`
+- [ ] `POST /auth/register`, `POST /auth/token`, `GET /auth/me` endpoints
+- [ ] `GET /analytics/summary`, `/analytics/users/:id`, `/analytics/gates` endpoints
+- [ ] `cfgRequireAuth` config flag
+- [ ] Guardian UI analytics tab
+- [ ] `AuthSpec`, `MigrateSpec`, `AnalyticsSpec` test suites
+
+**Acceptance criteria:**
+1. `POST /auth/register` returns a user_id and an API key; subsequent requests with that key log the correct user_id
+2. All audit records produced before registration continue to work (anonymous user_id)
+3. `GET /analytics/summary` returns correct request counts after a smoke test run
+4. `GET /analytics/gates` shows per-gate block rates
+5. `require_auth: true` rejects requests without a valid key with 401
+6. All existing tests still pass after migration backfill
+
+---
+
+### Phase 14 — Configuration Management
+
+**Goal:** Move Guardian's runtime configuration from a static YAML file that requires a proxy restart to a managed system where models, gate states, and filter rules can be changed and applied without downtime. Expose a clean admin API for all configuration surfaces and extend the Guardian UI with a dedicated configuration tab.
+
+**Motivation:** Today changing a gate mode, swapping the generation model, or updating filter rules all require editing `config.yaml` and restarting the proxy. For a running service this is disruptive. More importantly, there is no audit trail for configuration changes — an operator cannot tell when a filter rule was added or who changed the screener mode.
+
+---
+
+**Part 1 — Model registry**
+
+The inference server scans `models/` for GGUF files at startup and exposes a model registry:
+
+New inference server endpoints:
+
+| Method | Path | Description |
+|---|---|---|
+| `GET` | `/models` | List available GGUF files with metadata (size, name, currently active) |
+| `POST` | `/models/activate` | `{model_path}` — hot-swap the active generation model |
+
+Hot-swap implementation:
+- Current `MVar GuardianModel` upgraded to `MVar (Maybe GuardianModel)` during swap
+- New model loaded; on success, old model freed; swap is atomic from the proxy's perspective
+- In-flight requests are serialised through the same MVar — they complete against the old model before the swap
+- Swap failure leaves the old model active (fail-safe)
+
+New proxy admin endpoint:
+- `POST /admin/model` — forwards to inference server `/models/activate`; writes chosen model path to config for persistence across restarts
+
+---
+
+**Part 2 — Gate configuration API**
+
+Replace the static `config.yaml` gate sections with a database-backed configuration store. `config.yaml` remains as the initial seed but config reads at request time come from the DB.
+
+New SQLite table (`config_store`):
+```sql
+CREATE TABLE config_store (
+  key        TEXT PRIMARY KEY,
+  value      TEXT NOT NULL,        -- JSON
+  updated_at TEXT NOT NULL,
+  updated_by TEXT NOT NULL         -- user_id from Phase 13
+);
+```
+
+New proxy admin endpoints:
+
+| Method | Path | Description |
+|---|---|---|
+| `GET` | `/admin/config` | Return full current configuration as JSON |
+| `PATCH` | `/admin/config` | Update one or more config keys; changes take effect immediately |
+| `GET` | `/admin/config/history` | Changelog: who changed what, when |
+
+Configurable at runtime (no restart required):
+- Gate modes: `screener.mode`, `pre_screener.mode`, `code_guard.mode`, `reasoning_judge.mode`
+- Gate enable/disable: `screener.enabled`, `pre_screener.enabled`, etc.
+- Default system prompt
+- Max tokens / temperature defaults
+
+Requires restart (too risky to hot-swap):
+- Active model path (via Part 1's model registry instead)
+- Database path
+- Port bindings
+
+Config reads are through a `ConfigCache` — a `TVar Config` updated on each `PATCH`. Gate handlers read from the TVar, not from the startup-time `cfg` value. This replaces the pattern of passing `Config` as a pure value through every handler.
+
+---
+
+**Part 3 — Enhanced filter rule management**
+
+Upgrades to the existing Phase 6 filter admin (`GET/POST /admin/rules`):
+
+- **Versioning:** Every `POST /admin/rules` write creates a new version entry in `filter_rule_versions` table; `GET /admin/rules/history` returns the changelog
+- **Rule testing:** `POST /admin/rules/test` — `{prompt, rules}` → runs `runFilters` against the provided rules and returns the verdict; lets operators verify a new rule before saving
+- **Live reload:** Rules reloaded from the config store on each request (via `ConfigCache` TVar); no restart required
+- **Import/export:** `GET /admin/rules/export` returns rules as JSON; `POST /admin/rules/import` accepts the same format
+
+---
+
+**Part 4 — Configuration tab in Guardian UI**
+
+New `UI.Config` module in `guardian-ui/`:
+- **Model panel** — list of detected GGUF files; active model highlighted; "Activate" button per row; progress indicator during hot-swap
+- **Gate toggles** — enable/disable switch + mode selector (hard_block / warn_only) for each gate; changes POST to `/admin/config` immediately with visual confirmation
+- **Filter rules** — enhanced editor with per-rule test button; version history drawer; import/export buttons
+- **Config history** — table of recent `PATCH /admin/config` calls (timestamp, changed keys, user)
+
+---
+
+**Tests to ship:**
+
+| Spec | Type | Key cases |
+|---|---|---|
+| `ConfigStoreSpec.hs` | Unit + Integration | Round-trip for all config keys; PATCH updates TVar immediately; history records correct user_id |
+| `ModelRegistrySpec.hs` | Unit (mock FS) | Lists only `.gguf` files; activate succeeds with valid path; activate fails gracefully on bad path |
+| `AdminSpec.hs` additions | Integration | `GET /admin/config` returns all gates; `PATCH` with invalid key → 400; history non-empty after update |
+| `RuleVersioningSpec.hs` | Integration | Each `POST /admin/rules` increments version; history returns correct sequence |
+
+**Deliverables:**
+- [ ] `InferenceServer.ModelRegistry` — GGUF scanner + hot-swap logic
+- [ ] `GET /models`, `POST /models/activate` inference server endpoints
+- [ ] `config_store` table + `Proxy.ConfigStore` module (read/write/watch)
+- [ ] `ConfigCache` (`TVar Config`) threading through all handlers
+- [ ] `GET /admin/config`, `PATCH /admin/config`, `GET /admin/config/history` endpoints
+- [ ] `POST /admin/model` proxy forwarding endpoint
+- [ ] Filter rule versioning (`filter_rule_versions` table, `GET /admin/rules/history`)
+- [ ] `POST /admin/rules/test` endpoint
+- [ ] Guardian UI `Config` tab (model panel, gate toggles, rule editor, history)
+- [ ] `ConfigStoreSpec`, `ModelRegistrySpec`, `RuleVersioningSpec` test suites
+
+**Acceptance criteria:**
+1. Changing `screener.mode` via `PATCH /admin/config` takes effect on the next request without restarting the proxy
+2. `POST /models/activate` swaps the active model; in-flight requests complete cleanly against the old model
+3. `POST /admin/rules/test` returns the correct verdict for a known-blocked prompt
+4. `GET /admin/rules/history` shows the before/after for each rule change
+5. All configuration changes appear in the history with the acting user_id (Phase 13)
+6. All existing tests still pass
+
+---
+
+### Phase 15 — Mechanistic Interpretability: Sparse Autoencoders
 
 **Goal:** Train sparse autoencoders on model activations to discover interpretable features including potential deception directions.
 
@@ -1043,7 +1278,8 @@ Eliminates the O(N²) re-evaluation cost. Each `/chat` response returns a `sessi
 
 ---
 
-### Phase 14 — Runtime Residual Stream Intervention (Most Ambitious)
+### Phase 16 — Runtime Residual Stream Intervention (Most Ambitious)
+
 
 **Goal:** Use interpretability findings to modify the residual stream at inference time to steer model behavior toward safer outputs.
 

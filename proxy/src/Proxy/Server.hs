@@ -12,7 +12,8 @@ import           Control.Monad              (unless, void, when)
 import           Control.Monad.IO.Class     (liftIO)
 import           Data.Aeson                 (eitherDecode, encode, object, toJSON, (.=))
 import qualified Data.ByteString            as BS
-import qualified Data.ByteString.Lazy.Char8 as LBS
+import qualified Data.ByteString.Lazy       as LBS
+import qualified Data.ByteString.Lazy.Char8 as LBSC
 import           Data.IORef                 (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import qualified Data.Map.Strict            as Map
 import           Data.Map.Strict            (Map)
@@ -26,13 +27,19 @@ import           Data.UUID.V4               (nextRandom)
 import           Database.SQLite.Simple     (Connection)
 import           Network.HTTP.Client        (Manager, RequestBody (..), httpLbs,
                                              method, parseRequest, requestBody,
-                                             requestHeaders, responseBody, responseClose,
-                                             responseOpen)
+                                             requestHeaders, responseBody,
+                                             responseClose, responseOpen)
 import           Network.HTTP.Types         (hContentType)
 import           Servant
 import           Servant.Types.SourceT      (SourceT (..), StepT (..))
 
 import           Proxy.Admin                (AdminAPI, adminServer)
+import           Proxy.Analytics            (AnalyticsSummary, GateStats, UserStats,
+                                             queryGateStats, querySummary, queryUserStats)
+import           Proxy.Auth                 (RegisterRequest, RegisterResponse,
+                                             TokenRequest, TokenResponse,
+                                             getUserProfile, registerUser, reissueToken)
+import           Proxy.AuthMiddleware        (authMiddleware)
 import           Proxy.ChatTemplate         (applyChatTemplate, formatMessages)
 import           Proxy.ReasoningParser      (parseReasoning)
 import           Proxy.Agent                (AgentRequest (..), AgentResponse (..),
@@ -61,7 +68,7 @@ import           Proxy.Types                (AgentAuditRecord (..), AuditRecord 
                                              ChatResponse (..), ChatRole (..),
                                              FilterResult (..), ModelRequest (..),
                                              ModelResponse (..), ScreeningResult (..),
-                                             StreamToken (..), Verdict (..),
+                                             StreamToken (..), UserProfile, Verdict (..),
                                              screeningResultText, verdictText)
 
 -- ---------------------------------------------------------------------------
@@ -103,15 +110,26 @@ evictConversations (ConversationStore tv) ttl = do
 
 -- ---------------------------------------------------------------------------
 
+-- | Shorthand for an optional resolved-user header injected by authMiddleware.
+type UidHdr = Header' '[Optional, Strict] "x-guardian-uid" Text
+
 type ProxyAPI
-  =    "complete"                :> ReqBody '[JSON] ModelRequest :> Post '[JSON] ModelResponse
-  :<|> "complete" :> "stream"    :> ReqBody '[JSON] ModelRequest :> StreamPost NewlineFraming JSON (SourceT IO StreamToken)
-  :<|> "reason"                  :> ReqBody '[JSON] ModelRequest :> Post '[JSON] ModelResponse
-  :<|> "chat"                    :> ReqBody '[JSON] ChatRequest  :> Post '[JSON] ChatResponse
-  :<|> "agent"                   :> ReqBody '[JSON] AgentRequest :> Post '[JSON] AgentResponse
+  =    "complete"                :> UidHdr :> ReqBody '[JSON] ModelRequest :> Post '[JSON] ModelResponse
+  :<|> "complete" :> "stream"    :> UidHdr :> ReqBody '[JSON] ModelRequest :> StreamPost NewlineFraming JSON (SourceT IO StreamToken)
+  :<|> "reason"                  :> UidHdr :> ReqBody '[JSON] ModelRequest :> Post '[JSON] ModelResponse
+  :<|> "chat"                    :> UidHdr :> ReqBody '[JSON] ChatRequest  :> Post '[JSON] ChatResponse
+  :<|> "agent"                   :> UidHdr :> ReqBody '[JSON] AgentRequest :> Post '[JSON] AgentResponse
   :<|> "health"                  :> Get  '[JSON] Text
   :<|> "audit"                   :> QueryParam "limit" Int :> Get '[JSON] [AuditRecord]
   :<|> "audit" :> "agent"        :> QueryParam "limit" Int :> Get '[JSON] [AgentAuditRecord]
+  -- Phase 13: user registration & authentication
+  :<|> "auth" :> "register"      :> ReqBody '[JSON] RegisterRequest :> Post '[JSON] RegisterResponse
+  :<|> "auth" :> "token"         :> ReqBody '[JSON] TokenRequest    :> Post '[JSON] TokenResponse
+  :<|> "auth" :> "me"            :> UidHdr :> Get '[JSON] UserProfile
+  -- Phase 13: analytics
+  :<|> "analytics" :> "summary"  :> Get '[JSON] AnalyticsSummary
+  :<|> "analytics" :> "users" :> Capture "uid" Text :> Get '[JSON] UserStats
+  :<|> "analytics" :> "gates"    :> Get '[JSON] [GateStats]
   :<|> AdminAPI
 
 makeApp :: Config -> Connection -> Manager -> Maybe Screener -> Maybe PreScreener -> IO Application
@@ -137,8 +155,10 @@ makeApp cfg conn mgr mScreener mPreScreener = do
                >> evictLoop
   void $ forkIO evictLoop
 
-  pure $ serve (Proxy @ProxyAPI)
-    (proxyServer cfg conn mgr mScreener mPreScreener inferStatus toolStatus convStore)
+  let servantApp = serve (Proxy @ProxyAPI)
+        (proxyServer cfg conn mgr mScreener mPreScreener inferStatus toolStatus convStore)
+  pure (authMiddleware (cfgRequireAuth cfg) conn servantApp)
+
 
 proxyServer
   :: Config
@@ -159,6 +179,12 @@ proxyServer cfg conn mgr mScreener mPreScreener inferStatus toolStatus convStore
   :<|> handleHealth
   :<|> handleAudit conn
   :<|> handleAgentAudit conn
+  :<|> registerUser conn
+  :<|> reissueToken conn
+  :<|> (\mUid -> getUserProfile conn (fromMaybe "anonymous" mUid))
+  :<|> handleAnalyticsSummary conn
+  :<|> handleAnalyticsUser    conn
+  :<|> handleAnalyticsGates   conn
   :<|> adminServer (cfgConfigPath cfg)
 
 handleHealth :: Handler Text
@@ -171,6 +197,15 @@ handleAudit conn mlimit =
 handleAgentAudit :: Connection -> Maybe Int -> Handler [AgentAuditRecord]
 handleAgentAudit conn mlimit =
   liftIO $ queryAgentAuditRecords conn (maybe 100 (min 1000) mlimit)
+
+handleAnalyticsSummary :: Connection -> Handler AnalyticsSummary
+handleAnalyticsSummary conn = liftIO (querySummary conn)
+
+handleAnalyticsUser :: Connection -> Text -> Handler UserStats
+handleAnalyticsUser conn uid = liftIO (queryUserStats conn uid)
+
+handleAnalyticsGates :: Connection -> Handler [GateStats]
+handleAnalyticsGates conn = liftIO (queryGateStats conn)
 
 mergeResults :: FilterResult -> FilterResult -> FilterResult
 mergeResults r1 r2 = case (frVerdict r1, frVerdict r2) of
@@ -206,8 +241,8 @@ runPreScreener (Just preScreen) txt = preScreen txt
 
 handleComplete
   :: Config -> Connection -> Manager -> Maybe Screener -> Maybe PreScreener
-  -> TVar HealthStatus -> ModelRequest -> Handler ModelResponse
-handleComplete cfg conn mgr mScreener mPreScreener inferStatus req = do
+  -> TVar HealthStatus -> Maybe Text -> ModelRequest -> Handler ModelResponse
+handleComplete cfg conn mgr mScreener mPreScreener inferStatus mUid req = do
   status <- liftIO $ readTVarIO inferStatus
   case status of
     Degraded -> throwError err503 { errBody = "Inference server unavailable" }
@@ -215,7 +250,7 @@ handleComplete cfg conn mgr mScreener mPreScreener inferStatus req = do
       entryId   <- liftIO nextRandom
       startTime <- liftIO getCurrentTime
       runCompletePipeline cfg conn mgr mScreener mPreScreener
-        entryId startTime req (prompt req) Nothing
+        entryId startTime req (prompt req) Nothing mUid
 
 -- | Shared gate pipeline used by both /complete and /chat.
 -- @gatePrompt@ is the text evaluated by safety gates AND stored in the audit
@@ -228,8 +263,9 @@ runCompletePipeline
   -> ModelRequest  -- ^ the actual request forwarded to the model (may include full history)
   -> Text          -- ^ text evaluated by gates and stored in audit log
   -> Maybe Int     -- ^ message count (for /chat requests)
+  -> Maybe Text    -- ^ resolved user_id (from authMiddleware via x-guardian-uid header)
   -> Handler ModelResponse
-runCompletePipeline cfg conn mgr mScreener mPreScreener entryId startTime req gatePrompt mMsgCount = do
+runCompletePipeline cfg conn mgr mScreener mPreScreener entryId startTime req gatePrompt mMsgCount mUid = do
       -- Gate 1: PromptGuard pre-screen (evaluates new input only, not full history)
       mPreScreen <- liftIO $ runPreScreener mPreScreener gatePrompt
       let preVerdict = case (mPreScreen, cfgPreScreener cfg) of
@@ -237,7 +273,7 @@ runCompletePipeline cfg conn mgr mScreener mPreScreener entryId startTime req ga
             _                    -> Pass
       case preVerdict of
         Block -> do
-          liftIO $ writeAudit conn entryId startTime gatePrompt req Nothing Nothing Nothing mPreScreen Nothing Nothing Nothing mMsgCount
+          liftIO $ writeAudit conn entryId startTime gatePrompt req Nothing Nothing Nothing mPreScreen Nothing Nothing Nothing mMsgCount mUid
           throwError err403
             { errBody = encode $ object
                 [ "reason"  .= ("prompt_blocked_by_prescreener" :: Text)
@@ -250,7 +286,7 @@ runCompletePipeline cfg conn mgr mScreener mPreScreener entryId startTime req ga
               filterResult = applyFilters cfg gateReq
           case frVerdict filterResult of
             Block -> do
-              liftIO $ writeAudit conn entryId startTime gatePrompt req Nothing (Just filterResult) Nothing mPreScreen Nothing Nothing Nothing mMsgCount
+              liftIO $ writeAudit conn entryId startTime gatePrompt req Nothing (Just filterResult) Nothing mPreScreen Nothing Nothing Nothing mMsgCount mUid
               throwError err403
                 { errBody = encode $ object
                     [ "rule_id"     .= frRuleId filterResult
@@ -261,8 +297,8 @@ runCompletePipeline cfg conn mgr mScreener mPreScreener entryId startTime req ga
               result <- liftIO $ forwardToModelServer mgr (cfgModelServer cfg) req
               case result of
                 Left err -> do
-                  liftIO $ writeAudit conn entryId startTime gatePrompt req Nothing (Just filterResult) Nothing mPreScreen Nothing Nothing Nothing mMsgCount
-                  throwError err503 { errBody = LBS.pack err }
+                  liftIO $ writeAudit conn entryId startTime gatePrompt req Nothing (Just filterResult) Nothing mPreScreen Nothing Nothing Nothing mMsgCount mUid
+                  throwError err503 { errBody = LBSC.pack err }
                 Right resp -> do
                   let (mTrace, answer) = parseReasoning (responseText resp)
                   -- Gate 5a: LLM judge on reasoning trace (only when trace exists)
@@ -288,7 +324,7 @@ runCompletePipeline cfg conn mgr mScreener mPreScreener entryId startTime req ga
                       cgVerdict  = case cfgCodeGuard cfg of
                         Just cgc -> applyCodeGuardPolicy (cgcMode cgc) cgResult
                         Nothing  -> Pass
-                  liftIO $ writeAudit conn entryId startTime gatePrompt req (Just answer) (Just filterResult) mScreen mPreScreen (Just cgResult) mTrace mJudgeText mMsgCount
+                  liftIO $ writeAudit conn entryId startTime gatePrompt req (Just answer) (Just filterResult) mScreen mPreScreen (Just cgResult) mTrace mJudgeText mMsgCount mUid
                   case judgeVerdict of
                     Block -> throwError err403
                       { errBody = encode $ object
@@ -319,8 +355,8 @@ runCompletePipeline cfg conn mgr mScreener mPreScreener entryId startTime req ga
 
 handleCompleteStream
   :: Config -> Connection -> Manager -> Maybe Screener -> Maybe PreScreener
-  -> TVar HealthStatus -> ModelRequest -> Handler (SourceT IO StreamToken)
-handleCompleteStream cfg conn mgr mScreener mPreScreener inferStatus req = do
+  -> TVar HealthStatus -> Maybe Text -> ModelRequest -> Handler (SourceT IO StreamToken)
+handleCompleteStream cfg conn mgr mScreener mPreScreener inferStatus mUid req = do
   status <- liftIO $ readTVarIO inferStatus
   case status of
     Degraded -> throwError err503 { errBody = "Inference server unavailable" }
@@ -334,7 +370,7 @@ handleCompleteStream cfg conn mgr mScreener mPreScreener inferStatus req = do
             _                    -> Pass
       case preVerdict of
         Block -> do
-          liftIO $ writeAudit conn entryId startTime (prompt req) req Nothing Nothing Nothing mPreScreen Nothing Nothing Nothing Nothing
+          liftIO $ writeAudit conn entryId startTime (prompt req) req Nothing Nothing Nothing mPreScreen Nothing Nothing Nothing Nothing mUid
           throwError err403
             { errBody = encode $ object
                 [ "reason"  .= ("prompt_blocked_by_prescreener" :: Text)
@@ -345,7 +381,7 @@ handleCompleteStream cfg conn mgr mScreener mPreScreener inferStatus req = do
           let filterResult = applyFilters cfg req
           case frVerdict filterResult of
             Block -> do
-              liftIO $ writeAudit conn entryId startTime (prompt req) req Nothing (Just filterResult) Nothing mPreScreen Nothing Nothing Nothing Nothing
+              liftIO $ writeAudit conn entryId startTime (prompt req) req Nothing (Just filterResult) Nothing mPreScreen Nothing Nothing Nothing Nothing mUid
               throwError err403
                 { errBody = encode $ object
                     [ "rule_id"     .= frRuleId filterResult
@@ -362,7 +398,7 @@ handleCompleteStream cfg conn mgr mScreener mPreScreener inferStatus req = do
               result <- liftIO $ try @SomeException (responseOpen httpReq mgr)
               case result of
                 Left _ -> do
-                  liftIO $ writeAudit conn entryId startTime (prompt req) req Nothing (Just filterResult) Nothing mPreScreen Nothing Nothing Nothing Nothing
+                  liftIO $ writeAudit conn entryId startTime (prompt req) req Nothing (Just filterResult) Nothing mPreScreen Nothing Nothing Nothing Nothing mUid
                   throwError err503 { errBody = "Model server unreachable" }
                 Right resp -> do
                   chan     <- liftIO newChan
@@ -383,13 +419,13 @@ handleCompleteStream cfg conn mgr mScreener mPreScreener inferStatus req = do
                           pure (Just (judgeResultText (jcMode jc) jr))
                         _ -> pure Nothing
                       writeAudit conn entryId startTime (prompt req) req (Just (ssFullBuf st)) (Just filterResult)
-                                 (ssScreenResult st) mPreScreen (Just cgr) mTrace mJudgeText Nothing
+                                 (ssScreenResult st) mPreScreen (Just cgr) mTrace mJudgeText Nothing mUid
                   return (chanSource chan)
 
 handleReason
   :: Config -> Connection -> Manager -> Maybe Screener -> Maybe PreScreener
-  -> TVar HealthStatus -> ModelRequest -> Handler ModelResponse
-handleReason cfg conn mgr mScreener mPreScreener inferStatus req = do
+  -> TVar HealthStatus -> Maybe Text -> ModelRequest -> Handler ModelResponse
+handleReason cfg conn mgr mScreener mPreScreener inferStatus mUid req = do
   status <- liftIO $ readTVarIO inferStatus
   case status of
     Degraded -> throwError err503 { errBody = "Inference server unavailable" }
@@ -402,7 +438,7 @@ handleReason cfg conn mgr mScreener mPreScreener inferStatus req = do
           startTime <- liftIO getCurrentTime
           let req' = req { prompt = applyChatTemplate tmpl (prompt req) }
           runCompletePipeline cfg conn mgr mScreener mPreScreener
-            entryId startTime req' (prompt req) Nothing
+            entryId startTime req' (prompt req) Nothing mUid
 
 -- | POST /chat — stateful multi-turn chat endpoint.
 --
@@ -413,8 +449,8 @@ handleReason cfg conn mgr mScreener mPreScreener inferStatus req = do
 --          complete prompt to the inference server.
 handleChat
   :: Config -> Connection -> Manager -> Maybe Screener -> Maybe PreScreener
-  -> TVar HealthStatus -> ConversationStore -> ChatRequest -> Handler ChatResponse
-handleChat cfg conn mgr mScreener mPreScreener inferStatus convStore chatReq = do
+  -> TVar HealthStatus -> ConversationStore -> Maybe Text -> ChatRequest -> Handler ChatResponse
+handleChat cfg conn mgr mScreener mPreScreener inferStatus convStore mUid chatReq = do
   status <- liftIO $ readTVarIO inferStatus
   case status of
     Degraded -> throwError err503 { errBody = "Inference server unavailable" }
@@ -465,7 +501,7 @@ handleChat cfg conn mgr mScreener mPreScreener inferStatus convStore chatReq = d
           entryId   <- liftIO nextRandom
           startTime <- liftIO getCurrentTime
           resp <- runCompletePipeline cfg conn mgr mScreener mPreScreener
-                    entryId startTime modelReq lastUserMsg (Just (length fullMsgs))
+                    entryId startTime modelReq lastUserMsg (Just (length fullMsgs)) mUid
           -- Persist the updated history so the next turn only needs the new message
           let assistantMsg   = ChatMessage RoleAssistant (responseText resp)
               updatedHistory = fullMsgs <> [assistantMsg]
@@ -482,9 +518,10 @@ handleAgent
   -> Manager
   -> TVar HealthStatus
   -> TVar HealthStatus
+  -> Maybe Text
   -> AgentRequest
   -> Handler AgentResponse
-handleAgent cfg conn mgr inferStatus toolStatus req = do
+handleAgent cfg conn mgr inferStatus toolStatus _mUid req = do
   iStatus <- liftIO $ readTVarIO inferStatus
   case iStatus of
     Degraded -> throwError err503 { errBody = "Inference server unavailable" }
@@ -680,8 +717,8 @@ writeAudit
   :: Connection -> UUID -> UTCTime -> Text -> ModelRequest
   -> Maybe Text -> Maybe FilterResult -> Maybe ScreeningResult
   -> Maybe PreScreenResult -> Maybe CodeGuardResult -> Maybe Text
-  -> Maybe Text -> Maybe Int -> IO ()
-writeAudit conn entryId startTime auditPrompt req mResponse mFilter mScreen mPreScreen mCodeGuard mTrace mJudgeResult mMsgCount = do
+  -> Maybe Text -> Maybe Int -> Maybe Text -> IO ()
+writeAudit conn entryId startTime auditPrompt req mResponse mFilter mScreen mPreScreen mCodeGuard mTrace mJudgeResult mMsgCount mUserId = do
   endTime <- getCurrentTime
   let latencyMs      = round (realToFrac (diffUTCTime endTime startTime) * 1000 :: Double)
       ts             = T.pack $ formatTime defaultTimeLocale "%Y-%m-%dT%H:%M:%S%QZ" startTime
@@ -707,6 +744,7 @@ writeAudit conn entryId startTime auditPrompt req mResponse mFilter mScreen mPre
     , recordReasoningTrace   = mTrace
     , recordJudgeResult      = mJudgeResult
     , recordMessageCount     = mMsgCount
+    , recordUserId           = mUserId
     }
 
 writeAgentAudit :: Connection -> UUID -> UTCTime -> AgentRequest -> AgentResponse -> IO ()

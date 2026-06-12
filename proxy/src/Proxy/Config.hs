@@ -57,6 +57,8 @@ data Config = Config
   , cfgReasoningJudge      :: Maybe JudgeConfig   -- Gate 5a: reasoning trace judge
   , cfgAgentJudge          :: Maybe JudgeConfig   -- Gate 5b: agent action judge
   , cfgDefaultSystemPrompt :: Maybe Text          -- prepended to every /chat request
+  , cfgRequireAuth         :: Bool                -- reject requests without a valid API key
+  , cfgMaxRequestsPerUser  :: Maybe Int           -- per-user rate limit (future use)
   } deriving (Show)
 
 -- ---------------------------------------------------------------------------
@@ -87,6 +89,8 @@ data FilterConfig = FilterConfig
   , filterConfigReasoningJudge      :: Maybe JudgeYaml
   , filterConfigAgentJudge          :: Maybe JudgeYaml
   , filterConfigDefaultSystemPrompt :: Maybe Text
+  , filterConfigRequireAuth         :: Bool
+  , filterConfigMaxRequestsPerUser  :: Maybe Int
   }
 
 instance FromJSON FilterConfig where
@@ -102,6 +106,8 @@ instance FromJSON FilterConfig where
       <*> o .:? "reasoning_judge"
       <*> o .:? "agent_judge"
       <*> o .:? "default_system_prompt"
+      <*> o .:? "require_auth"           .!= False
+      <*> o .:? "max_requests_per_user"
 
 data ScreenerYaml = ScreenerYaml
   { syUrl  :: String
@@ -198,6 +204,8 @@ loadConfig = do
     , cfgReasoningJudge      = mrj
     , cfgAgentJudge          = maj
     , cfgDefaultSystemPrompt = filterConfigDefaultSystemPrompt fc
+    , cfgRequireAuth         = filterConfigRequireAuth fc
+    , cfgMaxRequestsPerUser  = filterConfigMaxRequestsPerUser fc
     }
 
 readFilterRules :: FilePath -> IO [FilterRule]
@@ -219,13 +227,13 @@ loadFilterConfig :: FilePath -> IO FilterConfig
 loadFilterConfig path = do
   exists <- doesFileExist path
   if not exists
-    then pure (FilterConfig [] Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing)
+    then pure (FilterConfig [] Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing False Nothing)
     else do
       result <- Yaml.decodeFileEither path
       case result of
         Left err -> do
           putStrLn $ "Warning: filter config parse error: " <> Yaml.prettyPrintParseException err
-          pure (FilterConfig [] Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing)
+          pure (FilterConfig [] Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing False Nothing)
         Right fc -> pure fc
 
 parseScreenerYaml :: ScreenerYaml -> Maybe ScreenConfig

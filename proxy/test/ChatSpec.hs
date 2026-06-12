@@ -45,6 +45,8 @@ baseConfig = Config
   , cfgReasoningJudge      = Nothing
   , cfgAgentJudge          = Nothing
   , cfgDefaultSystemPrompt = Nothing
+  , cfgRequireAuth         = False
+  , cfgMaxRequestsPerUser  = Nothing
   }
 
 noTemplateConfig :: Config

@@ -125,9 +125,15 @@ adminApiSpec = describe "Admin API" $ do
           , cfgToolExecutorUrl  = Nothing
           , cfgMaxAgentIter     = 10
           , cfgHealthIntervalMs = 60000
-          , cfgScreener         = Nothing
-          , cfgPreScreener      = Nothing
-          , cfgCodeGuard        = Nothing
+          , cfgScreener              = Nothing
+          , cfgPreScreener           = Nothing
+          , cfgCodeGuard             = Nothing
+          , cfgChatTemplate          = Nothing
+          , cfgReasoningJudge        = Nothing
+          , cfgAgentJudge            = Nothing
+          , cfgDefaultSystemPrompt   = Nothing
+          , cfgRequireAuth           = False
+          , cfgMaxRequestsPerUser    = Nothing
           }
     app <- makeApp cfg conn mgr Nothing Nothing
     writeRules cfgPath sampleRules

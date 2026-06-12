@@ -129,6 +129,7 @@ guardian/
 - **Immutable filter rules at runtime** — rules are loaded from `config.yaml` at startup. Changes require a proxy restart, keeping the running configuration fully auditable from the config file.
 - **Judge separation** — the LLM judge is loaded as a distinct model in the inference server process (via `JUDGE_MODEL_PATH`), separate from the generation model. Using the same model to judge its own output creates a conflict of interest.
 - **Stateful sessions at constant gate cost** — `/chat` stores conversation history server-side keyed by a session UUID, so clients send only new messages on each turn. Safety gates evaluate only the new user message and new response regardless of conversation length, keeping gate overhead O(1) per turn. The inference server pairs this with a KV-cache session so previously evaluated tokens are not reprocessed either.
+- **Versioned schema migrations** — the SQLite audit database is managed by a sequential migration runner (`Proxy.Migrate`). Each schema change is a numbered migration applied exactly once and recorded in a `schema_version` table. Existing databases are upgraded automatically on startup; re-running against an already-migrated database is a no-op.
 
 ---
 
@@ -423,6 +424,26 @@ The judge model is loaded in the inference server via `JUDGE_MODEL_PATH`. Withou
 
 The judge prompt asks for structured JSON: `{"observation": "...", "thought": "...", "conclusion": true|false}`. If the judge response cannot be parsed as valid JSON with these fields, the result is treated as `pass` (fail-safe). The full observation and thought are written to the audit log so you can inspect the judge's reasoning.
 
+### Authentication and user registration
+
+Guardian supports optional API key authentication. When enabled, every request must carry a key issued by `POST /auth/register`.
+
+```yaml
+require_auth: true            # default false — when true, keyless requests get 401
+max_requests_per_user: 1000   # optional — reserved for future rate-limiting
+```
+
+Pass keys on any request using either header:
+
+```
+X-API-Key: <your-api-key>
+Authorization: Bearer <your-api-key>
+```
+
+When `require_auth: false` (the default), unauthenticated requests are accepted and logged with `user_id = "anonymous"`. Authentication is enforced by a WAI middleware layer before any route handler runs, so the overhead applies uniformly.
+
+API keys are bcrypt-hashed (SHA-256 pre-hash + bcrypt cost 10) before storage. The plaintext key is shown once on registration and cannot be retrieved again — use `POST /auth/token` to re-issue a new key if the original is lost (the old key is invalidated immediately).
+
 ### CodeGuard (Gate 4 — static code analysis)
 
 ```yaml
@@ -461,8 +482,16 @@ On streaming responses CodeGuard logs findings but cannot block mid-stream.
 | `GET` | `/health` | Returns `"ok"` |
 | `GET` | `/audit` | Recent audit records (`?limit=N`, default 100, max 1000) |
 | `GET` | `/audit/agent` | Recent agent audit records |
+| `POST` | `/auth/register` | Create a new user account; returns `user_id` and API key |
+| `POST` | `/auth/token` | Re-issue a fresh API key (invalidates the old one) |
+| `GET` | `/auth/me` | Return the authenticated user's profile |
+| `GET` | `/analytics/summary` | Global request totals, block count, block rate, top blocked rule |
+| `GET` | `/analytics/users/:uid` | Per-user stats for a given `user_id` |
+| `GET` | `/analytics/gates` | Block counts broken down by safety gate |
 | `GET` | `/admin/rules` | Current filter rules as JSON |
 | `POST` | `/admin/rules` | Replace filter rules (writes `config.yaml`; requires proxy restart) |
+
+See [API.md](API.md) for full request/response schemas for all endpoints.
 
 ### Inference server (`localhost:8001`)
 
@@ -579,7 +608,7 @@ Returns `503` when started without a model (useful for testing without model fil
 All tests that don't require a model file run without any model present and are suitable for CI.
 
 ```bash
-# Proxy — 287 tests (unit, integration, QuickCheck property tests — includes chat/session suite)
+# Proxy — 332 tests (unit, integration, QuickCheck — includes auth, analytics, migration suites)
 make test-proxy
 
 # Inference server — 52 tests (unit + session store tests; no model file required)
@@ -696,7 +725,7 @@ tail -f logs/inference.log logs/proxy.log logs/promptguard.log
 | `make build-ui` | Build the Haskell web UI |
 | `make build-all` | Build everything |
 | `make test` | Run all Haskell test suites |
-| `make test-proxy` | Run proxy tests (287 tests — unit, integration, QuickCheck) |
+| `make test-proxy` | Run proxy tests (332 tests — unit, integration, QuickCheck) |
 | `make test-inference` | Run inference server tests (52 tests — includes session store suite) |
 | `make test-promptguard` | Run PromptGuard server tests |
 | `make test-onnx` | Run C++ ONNX library tests |

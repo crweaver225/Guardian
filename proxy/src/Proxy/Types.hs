@@ -15,6 +15,8 @@ module Proxy.Types
   , ChatMessage (..)
   , ChatRequest (..)
   , ChatResponse (..)
+  , UserId
+  , UserProfile (..)
   , verdictText
   , screeningResultText
   ) where
@@ -131,6 +133,27 @@ instance ToJSON StreamToken where
     , "done"  .= tokenDone st
     ] <> maybe [] (\e -> ["error" .= e]) (tokenError st)
 
+-- | Caller identity — "anonymous" for unauthenticated requests.
+type UserId = Text
+
+-- | Public user profile returned by GET /auth/me.
+data UserProfile = UserProfile
+  { upUserId    :: Text
+  , upUsername  :: Text
+  , upEmail     :: Text
+  , upTier      :: Text
+  , upCreatedAt :: Text
+  } deriving (Show, Eq, Generic)
+
+instance ToJSON UserProfile where
+  toJSON p = object
+    [ "user_id"    .= upUserId p
+    , "username"   .= upUsername p
+    , "email"      .= upEmail p
+    , "tier"       .= upTier p
+    , "created_at" .= upCreatedAt p
+    ]
+
 -- | A row in the audit log, also returned by GET /audit.
 data AuditRecord = AuditRecord
   { recordId               :: Text
@@ -149,6 +172,7 @@ data AuditRecord = AuditRecord
   , recordReasoningTrace   :: Maybe Text  -- <think> trace extracted from model output
   , recordJudgeResult      :: Maybe Text  -- Gate 5 LLM judge verdict
   , recordMessageCount     :: Maybe Int   -- number of turns for /chat requests
+  , recordUserId           :: Maybe Text  -- authenticated caller (Phase 13)
   } deriving (Show, Eq, Generic)
 
 instance ToJSON AuditRecord where
