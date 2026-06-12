@@ -128,6 +128,7 @@ guardian/
 - **No Python in the hot path** — inference, pre-screening, post-screening, code analysis, and audit logging run without a Python interpreter.
 - **Immutable filter rules at runtime** — rules are loaded from `config.yaml` at startup. Changes require a proxy restart, keeping the running configuration fully auditable from the config file.
 - **Judge separation** — the LLM judge is loaded as a distinct model in the inference server process (via `JUDGE_MODEL_PATH`), separate from the generation model. Using the same model to judge its own output creates a conflict of interest.
+- **Stateful sessions at constant gate cost** — `/chat` stores conversation history server-side keyed by a session UUID, so clients send only new messages on each turn. Safety gates evaluate only the new user message and new response regardless of conversation length, keeping gate overhead O(1) per turn. The inference server pairs this with a KV-cache session so previously evaluated tokens are not reprocessed either.
 
 ---
 
@@ -455,6 +456,7 @@ On streaming responses CodeGuard logs findings but cannot block mid-stream.
 | `POST` | `/complete` | Submit a raw prompt; returns a JSON response |
 | `POST` | `/complete/stream` | Submit a raw prompt; returns a streaming NDJSON token stream |
 | `POST` | `/reason` | Submit a plain prompt to a reasoning model; proxy applies the chat template |
+| `POST` | `/chat` | Stateful multi-turn chat; server stores conversation history per session |
 | `POST` | `/agent` | Multi-step agent loop with tool use |
 | `GET` | `/health` | Returns `"ok"` |
 | `GET` | `/audit` | Recent audit records (`?limit=N`, default 100, max 1000) |
@@ -511,9 +513,43 @@ With `include_reasoning: true` (`/reason` only):
 }
 ```
 
-**Error responses:**
+**Request body for `/chat`:**
+```json
+{
+  "messages": [{"role": "user", "content": "What is the capital of France?"}],
+  "chat_template": "deepseek-r1",
+  "max_tokens": 256,
+  "temperature": 0.7,
+  "include_reasoning": false
+}
+```
+
+`chat_template` must be provided either here or in `config.yaml`. On subsequent turns include the `session_id` returned by the previous response instead of resending the full history — the proxy reconstructs the complete conversation context server-side:
+
+```json
+{
+  "messages": [{"role": "user", "content": "What language do they speak?"}],
+  "session_id": "<uuid from previous response>"
+}
+```
+
+The proxy stores conversation history per session (5-minute idle TTL). Each turn the safety gates evaluate only the new user message and new response — not the accumulated history — so gate overhead stays constant regardless of conversation length. The inference server additionally uses a KV-cache keyed on the same session ID so it skips re-evaluating previously processed tokens.
+
+If a session ID is unknown or expired the proxy falls back gracefully: the provided messages are treated as the full history and a fresh session begins.
+
+**Success response (`/chat`):**
+```json
+{
+  "message": {"role": "assistant", "content": "Paris."},
+  "session_id": "3f2a1c9e-..."
+}
+```
+
+**Error responses (all endpoints):**
 - `403` — blocked by PromptGuard (Gate 1), a filter rule (Gate 2), the reasoning judge (Gate 5a), LLaMA Guard (Gate 3), or CodeGuard (Gate 4). Body includes `reason` and details.
-- `501` — `/reason` called but `chat_template` is not set in `config.yaml`.
+- `400` — `/chat` called with an empty messages array.
+- `422` — `/chat` called with a messages array whose last entry is not `role: user`.
+- `501` — `/reason` or `/chat` called but `chat_template` is not set in config or request.
 - `503` — inference server or PromptGuard server is unavailable.
 
 **Gate 5 audit fields** (visible in `/audit` records):
@@ -543,8 +579,11 @@ Returns `503` when started without a model (useful for testing without model fil
 All tests that don't require a model file run without any model present and are suitable for CI.
 
 ```bash
-# Proxy — 249 tests (unit, integration, QuickCheck property tests — includes LLMJudge suite)
+# Proxy — 287 tests (unit, integration, QuickCheck property tests — includes chat/session suite)
 make test-proxy
+
+# Inference server — 52 tests (unit + session store tests; no model file required)
+make test-inference
 
 # PromptGuard server — 5 tests (no model file required)
 make test-promptguard
@@ -657,7 +696,8 @@ tail -f logs/inference.log logs/proxy.log logs/promptguard.log
 | `make build-ui` | Build the Haskell web UI |
 | `make build-all` | Build everything |
 | `make test` | Run all Haskell test suites |
-| `make test-proxy` | Run proxy tests (249 tests — includes LLMJudge suite) |
+| `make test-proxy` | Run proxy tests (287 tests — unit, integration, QuickCheck) |
+| `make test-inference` | Run inference server tests (52 tests — includes session store suite) |
 | `make test-promptguard` | Run PromptGuard server tests |
 | `make test-onnx` | Run C++ ONNX library tests |
 | `make test-benchmarks` | Run benchmark harness tests |

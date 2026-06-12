@@ -12,6 +12,16 @@ struct GuardianModel {
     llama_context* ctx;
 };
 
+// A session holds a dedicated llama_context whose KV cache accumulates across
+// turns.  n_past tracks how many tokens are already evaluated so subsequent
+// calls skip prefix re-evaluation.
+struct GuardianSession {
+    llama_model*   model;   // NOT owned — shared with the GuardianModel
+    llama_context* ctx;     // owned by this session
+    int            n_past;  // tokens already in the KV cache
+    int            n_ctx;   // context window size (for overflow checking)
+};
+
 // ── Lifecycle ─────────────────────────────────────────────────────────────────
 
 void guardian_llama_init(void) {
@@ -232,4 +242,95 @@ int guardian_complete_stream(
     llama_sampler_free(smpl);
     llama_memory_clear(llama_get_memory(m->ctx), false);
     return 0;
+}
+
+// ── KV-cache sessions ────────────────────────────────────────────────────────
+
+GuardianSession* guardian_session_new(GuardianModel* m, int n_ctx_size) {
+    if (!m) return nullptr;
+
+    if (n_ctx_size <= 0) n_ctx_size = static_cast<int>(llama_n_ctx(m->ctx));
+
+    llama_context_params cparams = llama_context_default_params();
+    cparams.n_ctx = static_cast<uint32_t>(n_ctx_size);
+
+    llama_context* ctx = llama_init_from_model(m->model, cparams);
+    if (!ctx) return nullptr;
+
+    return new GuardianSession{m->model, ctx, 0, n_ctx_size};
+}
+
+// When llama_batch.pos == nullptr, llama.cpp automatically assigns positions
+// starting from seq_pos_max(seq_id) + 1.  This means llama_batch_get_one()
+// naturally continues from wherever the KV cache left off — no manual position
+// tracking required beyond n_past for the overflow check.
+char* guardian_session_complete(
+    GuardianSession* session,
+    const char*      full_prompt,
+    int              max_tokens,
+    float            temperature)
+{
+    if (!session || !full_prompt) return nullptr;
+
+    const llama_vocab* vocab = llama_model_get_vocab(session->model);
+
+    // Tokenize the full prompt.
+    std::vector<llama_token> all_tokens(session->n_ctx);
+    int n_all = llama_tokenize(
+        vocab,
+        full_prompt, static_cast<int32_t>(strlen(full_prompt)),
+        all_tokens.data(), static_cast<int32_t>(all_tokens.size()),
+        /*add_special=*/true,
+        /*parse_special=*/true
+    );
+    if (n_all < 0 || n_all >= session->n_ctx) return nullptr;
+    all_tokens.resize(n_all);
+
+    // Only evaluate the tokens that are NOT yet in the KV cache.
+    int n_new = n_all - session->n_past;
+    if (n_new < 0) n_new = 0;
+
+    // Abort if the new tokens + generated tokens would overflow the context.
+    if (n_all + max_tokens >= session->n_ctx) return nullptr;
+
+    if (n_new > 0) {
+        // pos == nullptr → llama picks up from seq_pos_max + 1 automatically.
+        llama_batch batch = llama_batch_get_one(
+            all_tokens.data() + session->n_past, n_new);
+        if (llama_decode(session->ctx, batch) != 0) return nullptr;
+        session->n_past += n_new;
+    }
+
+    llama_sampler* smpl = llama_sampler_chain_init(llama_sampler_chain_default_params());
+    llama_sampler_chain_add(smpl, llama_sampler_init_temp(temperature));
+    llama_sampler_chain_add(smpl, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+
+    std::string result;
+    result.reserve(static_cast<size_t>(max_tokens) * 4);
+
+    for (int i = 0; i < max_tokens; ++i) {
+        llama_token token = llama_sampler_sample(smpl, session->ctx, -1);
+        if (llama_vocab_is_eog(vocab, token)) break;
+
+        char piece[256];
+        int n_piece = llama_token_to_piece(vocab, token, piece, sizeof(piece), 0, true);
+        if (n_piece > 0) result.append(piece, static_cast<size_t>(n_piece));
+
+        llama_batch next = llama_batch_get_one(&token, 1);
+        if (llama_decode(session->ctx, next) != 0) break;
+        session->n_past++;
+    }
+
+    llama_sampler_free(smpl);
+
+    char* out = static_cast<char*>(malloc(result.size() + 1));
+    if (!out) return nullptr;
+    memcpy(out, result.c_str(), result.size() + 1);
+    return out;
+}
+
+void guardian_session_free(GuardianSession* session) {
+    if (!session) return;
+    llama_free(session->ctx);
+    delete session;
 }

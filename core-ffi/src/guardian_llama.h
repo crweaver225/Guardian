@@ -94,6 +94,54 @@ int guardian_complete_stream(
     void*                   user_data
 );
 
+/*
+ * KV-cache session: keeps a dedicated llama_context alive between turns so the
+ * inference server can skip re-evaluating conversation history that has already
+ * been processed.
+ *
+ * Typical flow:
+ *   1. guardian_session_new()         — allocate a fresh context (n_past = 0)
+ *   2. guardian_session_complete() ×N — each call evaluates only the tokens
+ *                                        beyond n_past and appends generated
+ *                                        tokens to the KV cache
+ *   3. guardian_session_free()        — release the context
+ *
+ * Thread safety: a single GuardianSession is NOT thread-safe.  The Haskell
+ * layer must serialise calls per session with an MVar.
+ */
+typedef struct GuardianSession GuardianSession;
+
+/*
+ * Allocate an empty session tied to the given model.
+ * n_ctx: context window size for this session's llama_context.
+ *   Pass 0 to reuse the same n_ctx the model was loaded with.
+ * Returns NULL on allocation failure.
+ */
+GuardianSession* guardian_session_new(GuardianModel* model, int n_ctx);
+
+/*
+ * Run a completion, reusing the KV cache already built for earlier turns.
+ *
+ * full_prompt must be the COMPLETE formatted prompt (all conversation turns
+ * concatenated with chat-template tokens).  The function tokenises it and
+ * evaluates only tokens beyond the session's current n_past, then generates
+ * up to max_tokens new tokens.
+ *
+ * On context overflow or any C-level error, returns NULL.  The caller should
+ * discard the session and fall back to guardian_complete() for fresh evaluation.
+ *
+ * The returned string is heap-allocated; free with guardian_free_string().
+ */
+char* guardian_session_complete(
+    GuardianSession* session,
+    const char*      full_prompt,
+    int              max_tokens,
+    float            temperature
+);
+
+/* Release the session and its llama_context. */
+void guardian_session_free(GuardianSession* session);
+
 #ifdef __cplusplus
 }
 #endif

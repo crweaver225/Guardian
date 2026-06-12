@@ -122,6 +122,7 @@ runAgent filterFn mJudge sandbox req =
                 , maxTokens        = agentMaxTokens req
                 , temperature      = agentTemperature req
                 , includeReasoning = Nothing
+                , sessionId        = Nothing
                 }
           let fr = filterFn modelReq
           case frVerdict fr of
@@ -144,7 +145,7 @@ runAgent filterFn mJudge sandbox req =
                     , agentTermination   = InferenceError (sandboxErrText err)
                     , agentJudgeVerdicts = reverse judgeVerdicts
                     }
-                Right (ModelResponse genText _) ->
+                Right (ModelResponse genText _ _) ->
                   let steps' = StepGeneration genText : steps
                   in case parseToolCall genText of
                     Nothing ->

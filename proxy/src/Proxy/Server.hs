@@ -3,8 +3,10 @@ module Proxy.Server
   , makeApp
   ) where
 
-import           Control.Concurrent         (Chan, forkIO, newChan, readChan, writeChan)
-import           Control.Concurrent.STM     (TVar, newTVarIO, readTVarIO)
+import           Control.Concurrent         (Chan, forkIO, newChan, readChan, threadDelay,
+                                             writeChan)
+import           Control.Concurrent.STM     (TVar, atomically, modifyTVar', newTVarIO,
+                                             readTVar, readTVarIO, writeTVar)
 import           Control.Exception          (SomeException, finally, try)
 import           Control.Monad              (unless, void, when)
 import           Control.Monad.IO.Class     (liftIO)
@@ -12,11 +14,13 @@ import           Data.Aeson                 (eitherDecode, encode, object, toJSO
 import qualified Data.ByteString            as BS
 import qualified Data.ByteString.Lazy.Char8 as LBS
 import           Data.IORef                 (IORef, modifyIORef', newIORef, readIORef, writeIORef)
+import qualified Data.Map.Strict            as Map
+import           Data.Map.Strict            (Map)
 import           Data.Maybe                 (fromMaybe)
 import           Data.Text                  (Text)
 import qualified Data.Text                  as T
-import           Data.Time                  (UTCTime, defaultTimeLocale, diffUTCTime,
-                                             formatTime, getCurrentTime)
+import           Data.Time                  (NominalDiffTime, UTCTime, defaultTimeLocale,
+                                             diffUTCTime, formatTime, getCurrentTime)
 import           Data.UUID                  (UUID, toText)
 import           Data.UUID.V4               (nextRandom)
 import           Database.SQLite.Simple     (Connection)
@@ -60,6 +64,45 @@ import           Proxy.Types                (AgentAuditRecord (..), AuditRecord 
                                              StreamToken (..), Verdict (..),
                                              screeningResultText, verdictText)
 
+-- ---------------------------------------------------------------------------
+-- Conversation store — proxy-side history, keyed by session_id
+-- ---------------------------------------------------------------------------
+
+data StoredConversation = StoredConversation
+  { scMessages  :: ![ChatMessage]
+  , scLastUsed  :: !UTCTime
+  }
+
+newtype ConversationStore = ConversationStore (TVar (Map Text StoredConversation))
+
+newConversationStore :: IO ConversationStore
+newConversationStore = ConversationStore <$> newTVarIO Map.empty
+
+getConversation :: ConversationStore -> Text -> IO (Maybe [ChatMessage])
+getConversation (ConversationStore tv) sid = do
+  now <- getCurrentTime
+  atomically $ do
+    m <- readTVar tv
+    case Map.lookup sid m of
+      Nothing -> pure Nothing
+      Just sc -> do
+        writeTVar tv $! Map.insert sid sc { scLastUsed = now } m
+        pure (Just (scMessages sc))
+
+upsertConversation :: ConversationStore -> Text -> [ChatMessage] -> IO ()
+upsertConversation (ConversationStore tv) sid msgs = do
+  now <- getCurrentTime
+  atomically $ modifyTVar' tv $
+    Map.insert sid StoredConversation { scMessages = msgs, scLastUsed = now }
+
+evictConversations :: ConversationStore -> NominalDiffTime -> IO ()
+evictConversations (ConversationStore tv) ttl = do
+  now <- getCurrentTime
+  atomically $ modifyTVar' tv $
+    Map.filter (\sc -> diffUTCTime now (scLastUsed sc) <= ttl)
+
+-- ---------------------------------------------------------------------------
+
 type ProxyAPI
   =    "complete"                :> ReqBody '[JSON] ModelRequest :> Post '[JSON] ModelResponse
   :<|> "complete" :> "stream"    :> ReqBody '[JSON] ModelRequest :> StreamPost NewlineFraming JSON (SourceT IO StreamToken)
@@ -88,8 +131,14 @@ makeApp cfg conn mgr mScreener mPreScreener = do
       HealthCheckConfig { hcUrl = url, hcIntervalMs = cfgHealthIntervalMs cfg }
       mgr toolStatus
 
+  convStore <- newConversationStore
+  let evictLoop = threadDelay (60 * 1_000_000)
+               >> evictConversations convStore 300
+               >> evictLoop
+  void $ forkIO evictLoop
+
   pure $ serve (Proxy @ProxyAPI)
-    (proxyServer cfg conn mgr mScreener mPreScreener inferStatus toolStatus)
+    (proxyServer cfg conn mgr mScreener mPreScreener inferStatus toolStatus convStore)
 
 proxyServer
   :: Config
@@ -99,12 +148,13 @@ proxyServer
   -> Maybe PreScreener
   -> TVar HealthStatus
   -> TVar HealthStatus
+  -> ConversationStore
   -> Server ProxyAPI
-proxyServer cfg conn mgr mScreener mPreScreener inferStatus toolStatus
+proxyServer cfg conn mgr mScreener mPreScreener inferStatus toolStatus convStore
   =    handleComplete       cfg conn mgr mScreener mPreScreener inferStatus
   :<|> handleCompleteStream cfg conn mgr mScreener mPreScreener inferStatus
   :<|> handleReason         cfg conn mgr mScreener mPreScreener inferStatus
-  :<|> handleChat           cfg conn mgr mScreener mPreScreener inferStatus
+  :<|> handleChat           cfg conn mgr mScreener mPreScreener inferStatus convStore
   :<|> handleAgent          cfg conn mgr                        inferStatus toolStatus
   :<|> handleHealth
   :<|> handleAudit conn
@@ -264,6 +314,7 @@ runCompletePipeline cfg conn mgr mScreener mPreScreener entryId startTime req ga
                                    if includeReasoning req == Just True
                                    then mTrace
                                    else Nothing
+                               , responseSessionId = responseSessionId resp
                                }
 
 handleCompleteStream
@@ -353,13 +404,17 @@ handleReason cfg conn mgr mScreener mPreScreener inferStatus req = do
           runCompletePipeline cfg conn mgr mScreener mPreScreener
             entryId startTime req' (prompt req) Nothing
 
--- | POST /chat — accepts an OpenAI-compatible messages array, formats it
--- with the configured chat template, runs all five safety gates, and returns
--- a structured @ChatResponse@.
+-- | POST /chat — stateful multi-turn chat endpoint.
+--
+-- Turn 1: client sends full messages array (no session_id).
+-- Turn 2+: client sends only the new user message(s) plus the session_id
+--          returned from the previous turn.  The proxy retrieves the stored
+--          conversation history, appends the new messages, and forwards the
+--          complete prompt to the inference server.
 handleChat
   :: Config -> Connection -> Manager -> Maybe Screener -> Maybe PreScreener
-  -> TVar HealthStatus -> ChatRequest -> Handler ChatResponse
-handleChat cfg conn mgr mScreener mPreScreener inferStatus chatReq = do
+  -> TVar HealthStatus -> ConversationStore -> ChatRequest -> Handler ChatResponse
+handleChat cfg conn mgr mScreener mPreScreener inferStatus convStore chatReq = do
   status <- liftIO $ readTVarIO inferStatus
   case status of
     Degraded -> throwError err503 { errBody = "Inference server unavailable" }
@@ -371,36 +426,54 @@ handleChat cfg conn mgr mScreener mPreScreener inferStatus chatReq = do
         Nothing -> throwError err501
           { errBody = "chat_template not set — provide it in the request body or config.yaml" }
         Just tmpl -> do
-          let msgs = chatMessages chatReq
-          -- Validate: non-empty messages, last must be user
-          when (null msgs) $
+          let newMsgs = chatMessages chatReq
+          -- Validate: client must supply at least one message ending with role:user
+          when (null newMsgs) $
             throwError err400 { errBody = encode $ object
               [ "reason" .= ("messages list must not be empty" :: Text) ] }
-          case chatRole (last msgs) of
+          case chatRole (last newMsgs) of
             RoleUser -> pure ()
             _ -> throwError err422 { errBody = encode $ object
               [ "reason" .= ("last message must have role: user" :: Text) ] }
-          -- Prepend default system prompt if configured
+          -- Resolve session ID and full conversation history.
+          -- Hit  → stored history + new messages from client.
+          -- Miss → treat client messages as the full history (graceful fallback).
+          (effectiveSid, fullMsgs) <- liftIO $ case chatSessionId chatReq of
+            Nothing  -> do
+              newSid <- toText <$> nextRandom
+              pure (newSid, newMsgs)
+            Just sid -> do
+              mHistory <- getConversation convStore sid
+              case mHistory of
+                Nothing      -> pure (sid, newMsgs)
+                Just history -> pure (sid, history <> newMsgs)
+          -- Prepend default system prompt (not stored in conversation history)
           let msgsWithSystem = case cfgDefaultSystemPrompt cfg of
-                Nothing  -> msgs
-                Just sys -> ChatMessage RoleSystem sys : msgs
+                Nothing  -> fullMsgs
+                Just sys -> ChatMessage RoleSystem sys : fullMsgs
           let reasoning       = chatIncludeReason chatReq == Just True
               formattedPrompt = formatMessages tmpl reasoning msgsWithSystem
-          let lastUserMsg     = chatContent (last msgs)
+              lastUserMsg     = chatContent (last fullMsgs)
               modelReq = ModelRequest
                 { prompt           = formattedPrompt
                 , model            = chatModel chatReq
                 , maxTokens        = chatMaxTokens chatReq
                 , temperature      = chatTemperature chatReq
                 , includeReasoning = chatIncludeReason chatReq
+                , sessionId        = Just effectiveSid
                 }
           entryId   <- liftIO nextRandom
           startTime <- liftIO getCurrentTime
           resp <- runCompletePipeline cfg conn mgr mScreener mPreScreener
-                    entryId startTime modelReq lastUserMsg (Just (length msgs))
+                    entryId startTime modelReq lastUserMsg (Just (length fullMsgs))
+          -- Persist the updated history so the next turn only needs the new message
+          let assistantMsg   = ChatMessage RoleAssistant (responseText resp)
+              updatedHistory = fullMsgs <> [assistantMsg]
+          liftIO $ upsertConversation convStore effectiveSid updatedHistory
           pure ChatResponse
-            { chatResponseMessage = ChatMessage RoleAssistant (responseText resp)
-            , chatReasoningTrace  = responseReasoning resp
+            { chatResponseMessage   = assistantMsg
+            , chatReasoningTrace    = responseReasoning resp
+            , chatResponseSessionId = Just effectiveSid
             }
 
 handleAgent

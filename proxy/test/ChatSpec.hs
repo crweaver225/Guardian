@@ -14,8 +14,8 @@ import           Test.Hspec.Wai
 
 import           Proxy.Audit                      (initDb, queryAuditRecords)
 import           Proxy.Types                      (AuditRecord (..), ChatRequest (..),
-                                                   ChatMessage (..), ChatRole (..),
-                                                   ChatTemplate (..), Verdict (..))
+                                                   ChatMessage (..), ChatResponse (..),
+                                                   ChatRole (..), ChatTemplate (..), Verdict (..))
 import           Proxy.Config                     (Config (..))
 import           Proxy.Filter                     (FilterRule (..))
 import           Proxy.Server                     (makeApp)
@@ -112,7 +112,7 @@ spec = describe "POST /chat" $ do
     runIO $ void $ forkIO $
       Warp.runSettingsSocket Warp.defaultSettings mockSock $ \_ respond ->
         respond (responseLBS status200 [(hContentType, "application/json")]
-                             "{\"text\":\"The answer is 4.\"}")
+                             "{\"text\":\"The answer is 4.\",\"session_id\":\"mock-session-abc\"}")
     runIO $ threadDelay 20000
     let mockUrl = "http://127.0.0.1:" <> show mockPort
 
@@ -177,6 +177,36 @@ spec = describe "POST /chat" $ do
         rows <- liftIO $ queryAuditRecords auditConn 100
         let matches = filter (\r -> recordPrompt r == "the last question") rows
         liftIO $ length matches `shouldBe` 1
+
+      it "response includes session_id when inference server returns one" $ do
+        resp <- request "POST" "/chat"
+                  [("Content-Type", "application/json")]
+                  (chatBody [ChatMessage RoleUser "hi"])
+        liftIO $ LBSC.unpack (simpleBody resp) `shouldContain` "\"session_id\""
+
+      it "passing session_id in request is forwarded (200 response)" $
+        request "POST" "/chat"
+          [("Content-Type", "application/json")]
+          (encode (object [ "messages"    .= [ChatMessage RoleUser "hi"]
+                          , "session_id"  .= ("existing-session" :: String)
+                          ]))
+          `shouldRespondWith` 200
+
+      it "second turn only needs the new message when session_id is provided" $ do
+        resp1 <- request "POST" "/chat"
+                   [("Content-Type", "application/json")]
+                   (chatBody [ChatMessage RoleUser "first question"])
+        case decode (simpleBody resp1) of
+          Nothing -> liftIO $ expectationFailure "could not decode turn-1 response"
+          Just cr -> case chatResponseSessionId cr of
+            Nothing  -> liftIO $ expectationFailure "turn-1 response missing session_id"
+            Just sid ->
+              request "POST" "/chat"
+                [("Content-Type", "application/json")]
+                (encode (object [ "messages"   .= [ChatMessage RoleUser "second question"]
+                                , "session_id" .= sid
+                                ]))
+                `shouldRespondWith` 200
 
   -- -----------------------------------------------------------------
   -- Safety gates fire on /chat

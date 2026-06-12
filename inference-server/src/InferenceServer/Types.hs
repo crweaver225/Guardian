@@ -22,20 +22,25 @@ data ModelRequest = ModelRequest
   , model       :: Maybe Text
   , maxTokens   :: Maybe Int
   , temperature :: Maybe Double
+  , sessionId   :: Maybe Text  -- KV-cache session ID; Nothing = no session
   } deriving (Show, Eq, Generic)
 
 instance FromJSON ModelRequest where parseJSON = genericParseJSON snakeOptions
 instance ToJSON   ModelRequest where toJSON    = genericToJSON   snakeOptions
 
 data ModelResponse = ModelResponse
-  { responseText :: Text
+  { responseText      :: Text
+  , responseSessionId :: Maybe Text  -- session ID allocated/reused for this request
   } deriving (Show, Eq, Generic)
 
 instance FromJSON ModelResponse where
-  parseJSON = withObject "ModelResponse" $ \o -> ModelResponse <$> o .: "text"
+  parseJSON = withObject "ModelResponse" $ \o ->
+    ModelResponse <$> o .: "text" <*> o .:? "session_id"
 
 instance ToJSON ModelResponse where
-  toJSON (ModelResponse t) = object ["text" .= t]
+  toJSON r = object $
+    [ "text" .= responseText r ]
+    <> maybe [] (\s -> ["session_id" .= s]) (responseSessionId r)
 
 data ScreenRequest = ScreenRequest
   { screenPrompt    :: Text

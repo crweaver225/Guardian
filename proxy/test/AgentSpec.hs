@@ -23,7 +23,7 @@ blockFilter _ = FilterResult Block (Just "test-rule") (Just "blocked in test")
 
 staticSandbox :: Text -> SandboxHandle
 staticSandbox txt = mockSandbox
-  (\_ -> pure (Right (ModelResponse txt Nothing)))
+  (\_ -> pure (Right (ModelResponse txt Nothing Nothing)))
   (\_ -> pure (Left  (SandboxRejected "no tools in static sandbox")))
 
 -- First call returns a tool call, second returns a final response.
@@ -36,15 +36,15 @@ toolThenDoneSandbox = do
       modifyIORef' counter (+1)
       if n == 0
         then pure $ Right $ ModelResponse
-               "I'll calculate.\nTOOL: {\"name\": \"run_python\", \"args\": {\"code\": \"print(2+2)\"}}" Nothing
-        else pure $ Right $ ModelResponse "The answer is 4." Nothing)
+               "I'll calculate.\nTOOL: {\"name\": \"run_python\", \"args\": {\"code\": \"print(2+2)\"}}" Nothing Nothing
+        else pure $ Right $ ModelResponse "The answer is 4." Nothing Nothing)
     (\_ -> pure $ Right $ ToolResult RunPython "4\n" Nothing)
 
 -- Always returns a tool call — drives the iteration cap.
 loopingSandbox :: SandboxHandle
 loopingSandbox = mockSandbox
   (\_ -> pure $ Right $ ModelResponse
-     "TOOL: {\"name\": \"run_python\", \"args\": {\"code\": \"print(1)\"}}" Nothing)
+     "TOOL: {\"name\": \"run_python\", \"args\": {\"code\": \"print(1)\"}}" Nothing Nothing)
   (\_ -> pure $ Right $ ToolResult RunPython "1\n" Nothing)
 
 baseRequest :: AgentRequest

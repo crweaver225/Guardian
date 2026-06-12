@@ -30,7 +30,8 @@ main = do
     withOptionalGuard cfg $ \mGuard ->
       withOptionalJudge cfg $ \mJudge -> do
         putStrLn "Model(s) loaded — ready"
-        run (cfgPort cfg) (makeApp model mGuard mJudge)
+        app <- makeApp cfg model mGuard mJudge
+        run (cfgPort cfg) app
 
   c_guardian_llama_cleanup
 

@@ -1,5 +1,6 @@
 module InferenceServer.Model
   ( Model (..)   -- constructor exported so tests can build a null model
+  , Session (..) -- constructor exported so tests can build a null session
   , ModelError (..)
   , loadModel
   , freeModel
@@ -7,6 +8,9 @@ module InferenceServer.Model
   , complete
   , completeStream
   , screenComplete
+  , newSession
+  , resumeSession
+  , freeSession
   ) where
 
 import           Control.Concurrent  (MVar, newMVar, withMVar)
@@ -25,6 +29,13 @@ import           InferenceServer.FFI
 data Model = Model
   { _ptr  :: !(Ptr GuardianModel)
   , _lock :: !(MVar ())
+  }
+
+-- | Safe handle to a KV-cache session.
+-- The MVar serialises per-session calls — a GuardianSession is not thread-safe.
+data Session = Session
+  { _sPtr  :: !(Ptr GuardianSession)
+  , _sLock :: !(MVar ())
   }
 
 data ModelError
@@ -103,3 +114,39 @@ completeStream m prompt maxTokens temperature onToken =
              nullPtr
     freeHaskellFunPtr cb
     when (ret /= 0) $ throwIO (InferenceError "guardian_complete_stream returned -1")
+
+-- | Allocate a new empty KV-cache session tied to the given model.
+-- Returns 'Nothing' if llama_context allocation fails (e.g. OOM).
+-- Pass @nCtxSize = 0@ to reuse the model's configured context window.
+newSession :: Model -> Int -> IO (Maybe Session)
+newSession m nCtxSize =
+  withMVar (_lock m) $ \_ -> do
+    ptr <- c_guardian_session_new (_ptr m) (fromIntegral nCtxSize)
+    if ptr == nullPtr
+      then pure Nothing
+      else do
+        lk <- newMVar ()
+        pure (Just Session { _sPtr = ptr, _sLock = lk })
+
+-- | Resume completion from a cached session.
+-- Returns 'Left' on context overflow or C-level error; the caller should
+-- discard the session and fall back to a fresh 'complete' call.
+resumeSession :: Session -> Text -> Int -> Double -> IO (Either String Text)
+resumeSession s prompt maxTokens temperature =
+  withMVar (_sLock s) $ \_ ->
+  withCString (T.unpack prompt) $ \p -> do
+    result <- c_guardian_session_complete
+                (_sPtr s)
+                p
+                (fromIntegral maxTokens)
+                (CFloat (realToFrac temperature))
+    if result == nullPtr
+      then pure (Left "guardian_session_complete returned NULL (overflow or error)")
+      else do
+        text <- peekCString result
+        c_guardian_free_string result
+        pure (Right (T.pack text))
+
+-- | Release a session and its dedicated llama_context.
+freeSession :: Session -> IO ()
+freeSession s = c_guardian_session_free (_sPtr s)

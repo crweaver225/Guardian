@@ -1,5 +1,6 @@
 module InferenceServer.FFI
   ( GuardianModel
+  , GuardianSession
   , CTokenCallback
   , c_guardian_llama_init
   , c_guardian_llama_cleanup
@@ -10,15 +11,19 @@ module InferenceServer.FFI
   , c_guardian_free_string
   , mkTokenCallback
   , c_guardian_complete_stream
+  , c_guardian_session_new
+  , c_guardian_session_complete
+  , c_guardian_session_free
   ) where
 
 import           Foreign.C.String (CString)
 import           Foreign.C.Types  (CFloat (..), CInt (..))
 import           Foreign.Ptr      (FunPtr, Ptr)
 
--- Opaque handle to the C-side GuardianModel struct.
--- Haskell never looks inside; it only passes Ptr GuardianModel to C functions.
+-- Opaque handles to C-side structs.
+-- Haskell never looks inside; it only passes Ptr X to C functions.
 data GuardianModel
+data GuardianSession
 
 foreign import ccall "guardian_llama_init"
   c_guardian_llama_init :: IO ()
@@ -64,3 +69,18 @@ foreign import ccall safe "guardian_complete_stream"
     -> FunPtr CTokenCallback
     -> Ptr ()
     -> IO CInt
+
+-- | Allocate an empty KV-cache session.  Pass 0 for n_ctx to reuse the
+-- model's context window size.  Returns nullPtr on failure.
+foreign import ccall unsafe "guardian_session_new"
+  c_guardian_session_new :: Ptr GuardianModel -> CInt -> IO (Ptr GuardianSession)
+
+-- | Resume completion from a saved session.  Returns nullPtr on overflow or
+-- any C-level error; the caller should discard the session on NULL.
+foreign import ccall unsafe "guardian_session_complete"
+  c_guardian_session_complete
+    :: Ptr GuardianSession -> CString -> CInt -> CFloat -> IO CString
+
+-- | Free a session and its llama_context.
+foreign import ccall unsafe "guardian_session_free"
+  c_guardian_session_free :: Ptr GuardianSession -> IO ()

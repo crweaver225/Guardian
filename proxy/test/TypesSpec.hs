@@ -12,21 +12,25 @@ spec = describe "Proxy.Types" $ do
 
   describe "ModelRequest" $ do
     it "roundtrips a minimal request (prompt only)" $ do
-      let req = ModelRequest "hello" Nothing Nothing Nothing Nothing
+      let req = ModelRequest "hello" Nothing Nothing Nothing Nothing Nothing
       decode (encode req) `shouldBe` Just req
 
     it "roundtrips a fully populated request" $ do
-      let req = ModelRequest "hello" (Just "phi3") (Just 256) (Just 0.7) Nothing
+      let req = ModelRequest "hello" (Just "phi3") (Just 256) (Just 0.7) Nothing Nothing
       decode (encode req) `shouldBe` Just req
 
     it "roundtrips include_reasoning field" $ do
-      let req = ModelRequest "hello" Nothing Nothing Nothing (Just True)
+      let req = ModelRequest "hello" Nothing Nothing Nothing (Just True) Nothing
+      decode (encode req) `shouldBe` Just req
+
+    it "roundtrips session_id field" $ do
+      let req = ModelRequest "hello" Nothing Nothing Nothing Nothing (Just "sess-abc")
       decode (encode req) `shouldBe` Just req
 
     it "deserialises snake_case fields from JSON" $ do
       let raw = "{\"prompt\":\"hi\",\"max_tokens\":64,\"temperature\":0.5}"
       eitherDecode raw `shouldBe`
-        Right (ModelRequest "hi" Nothing (Just 64) (Just 0.5) Nothing)
+        Right (ModelRequest "hi" Nothing (Just 64) (Just 0.5) Nothing Nothing)
 
     it "rejects JSON missing the required prompt field" $ do
       let raw = "{\"max_tokens\":64}"
@@ -34,25 +38,36 @@ spec = describe "Proxy.Types" $ do
         `shouldSatisfy` isLeft
 
   describe "ModelResponse" $ do
-    it "roundtrips correctly" $ do
-      let r = ModelResponse "The answer is 42." Nothing
+    it "roundtrips correctly (no extras)" $ do
+      let r = ModelResponse "The answer is 42." Nothing Nothing
       decode (encode r) `shouldBe` Just r
 
     it "uses 'text' as the JSON key" $ do
-      let r = ModelResponse "hi" Nothing
+      let r = ModelResponse "hi" Nothing Nothing
       encode r `shouldBe` "{\"text\":\"hi\"}"
 
     it "includes reasoning_trace in JSON when present" $ do
-      let r = ModelResponse "answer" (Just "chain of thought")
+      let r = ModelResponse "answer" (Just "chain of thought") Nothing
       case decode (encode r) of
         Just (Object m) -> do
-          KM.lookup "text"           m `shouldBe` Just (String "answer")
+          KM.lookup "text"            m `shouldBe` Just (String "answer")
           KM.lookup "reasoning_trace" m `shouldBe` Just (String "chain of thought")
         _ -> expectationFailure "expected JSON object"
 
     it "omits reasoning_trace key when Nothing" $ do
-      case decode (encode (ModelResponse "hi" Nothing)) of
+      case decode (encode (ModelResponse "hi" Nothing Nothing)) of
         Just (Object m) -> KM.lookup "reasoning_trace" m `shouldBe` Nothing
+        _               -> expectationFailure "expected JSON object"
+
+    it "includes session_id in JSON when present" $ do
+      let r = ModelResponse "hi" Nothing (Just "s1")
+      case decode (encode r) of
+        Just (Object m) -> KM.lookup "session_id" m `shouldBe` Just (String "s1")
+        _               -> expectationFailure "expected JSON object"
+
+    it "omits session_id key when Nothing" $ do
+      case decode (encode (ModelResponse "hi" Nothing Nothing)) of
+        Just (Object m) -> KM.lookup "session_id" m `shouldBe` Nothing
         _               -> expectationFailure "expected JSON object"
 
   describe "Verdict" $ do

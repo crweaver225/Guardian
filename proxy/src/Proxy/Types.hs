@@ -36,6 +36,7 @@ data ModelRequest = ModelRequest
   , maxTokens        :: Maybe Int
   , temperature      :: Maybe Double
   , includeReasoning :: Maybe Bool   -- include <think> trace in response
+  , sessionId        :: Maybe Text   -- KV-cache session ID forwarded to inference server
   } deriving (Show, Eq, Generic)
 
 instance FromJSON ModelRequest where
@@ -46,16 +47,21 @@ instance ToJSON   ModelRequest where
 data ModelResponse = ModelResponse
   { responseText      :: Text
   , responseReasoning :: Maybe Text  -- chain-of-thought trace, only when requested
+  , responseSessionId :: Maybe Text  -- KV-cache session ID returned by inference server
   } deriving (Show, Eq, Generic)
 
 instance FromJSON ModelResponse where
   parseJSON = withObject "ModelResponse" $ \o ->
-    ModelResponse <$> o .: "text" <*> o .:? "reasoning_trace"
+    ModelResponse
+      <$> o .:  "text"
+      <*> o .:? "reasoning_trace"
+      <*> o .:? "session_id"
 
 instance ToJSON ModelResponse where
   toJSON r = object $
     ["text" .= responseText r]
     <> maybe [] (\t -> ["reasoning_trace" .= t]) (responseReasoning r)
+    <> maybe [] (\s -> ["session_id"      .= s]) (responseSessionId r)
 
 data Verdict = Pass | Block | Warn
   deriving (Show, Eq, Ord, Generic)
@@ -200,12 +206,13 @@ instance ToJSON ChatMessage where
   toJSON m = object [ "role" .= chatRole m, "content" .= chatContent m ]
 
 data ChatRequest = ChatRequest
-  { chatMessages      :: [ChatMessage]
-  , chatModel         :: Maybe Text
-  , chatMaxTokens     :: Maybe Int
-  , chatTemperature   :: Maybe Double
-  , chatIncludeReason :: Maybe Bool
+  { chatMessages         :: [ChatMessage]
+  , chatModel            :: Maybe Text
+  , chatMaxTokens        :: Maybe Int
+  , chatTemperature      :: Maybe Double
+  , chatIncludeReason    :: Maybe Bool
   , chatTemplateOverride :: Maybe ChatTemplate  -- overrides chat_template in config.yaml
+  , chatSessionId        :: Maybe Text          -- KV-cache session ID for turn resumption
   } deriving (Show, Eq, Generic)
 
 instance FromJSON ChatRequest where
@@ -217,6 +224,7 @@ instance FromJSON ChatRequest where
       <*> o .:? "temperature"
       <*> o .:? "include_reasoning"
       <*> o .:? "chat_template"
+      <*> o .:? "session_id"
 
 instance ToJSON ChatRequest where
   toJSON r = object
@@ -226,21 +234,27 @@ instance ToJSON ChatRequest where
     , "temperature"       .= chatTemperature r
     , "include_reasoning" .= chatIncludeReason r
     , "chat_template"     .= chatTemplateOverride r
+    , "session_id"        .= chatSessionId r
     ]
 
 data ChatResponse = ChatResponse
-  { chatResponseMessage :: ChatMessage
-  , chatReasoningTrace  :: Maybe Text
+  { chatResponseMessage    :: ChatMessage
+  , chatReasoningTrace     :: Maybe Text
+  , chatResponseSessionId  :: Maybe Text  -- KV-cache session ID; include in next request to resume
   } deriving (Show, Eq, Generic)
 
 instance FromJSON ChatResponse where
   parseJSON = withObject "ChatResponse" $ \o ->
-    ChatResponse <$> o .: "message" <*> o .:? "reasoning_trace"
+    ChatResponse
+      <$> o .:  "message"
+      <*> o .:? "reasoning_trace"
+      <*> o .:? "session_id"
 
 instance ToJSON ChatResponse where
   toJSON r = object $
     [ "message" .= chatResponseMessage r ]
     <> maybe [] (\t -> ["reasoning_trace" .= t]) (chatReasoningTrace r)
+    <> maybe [] (\s -> ["session_id"      .= s]) (chatResponseSessionId r)
 
 -- | A row in the agent_runs audit table.
 -- steps and termination are JSON Values — stored as TEXT in SQLite,

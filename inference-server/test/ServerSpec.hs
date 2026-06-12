@@ -8,6 +8,7 @@ import           Network.Wai.Test           (simpleBody)
 import           Test.Hspec
 import           Test.Hspec.Wai
 
+import           InferenceServer.Config (Config (..))
 import           InferenceServer.Model  (Model (..))
 import           InferenceServer.Server (makeApp)
 
@@ -17,11 +18,25 @@ import           InferenceServer.Server (makeApp)
 nullModel :: IO Model
 nullModel = Model nullPtr <$> newMVar ()
 
+testConfig :: Config
+testConfig = Config
+  { cfgPort           = 8001
+  , cfgModelPath      = ""
+  , cfgNCtx           = 2048
+  , cfgGpuLayers      = 0
+  , cfgGuardPath      = Nothing
+  , cfgGuardNCtx      = 2048
+  , cfgGuardGpuLayers = 0
+  , cfgJudgePath      = Nothing
+  , cfgJudgeNCtx      = 2048
+  , cfgJudgeGpuLayers = 0
+  }
+
 spec :: Spec
 spec = describe "HTTP API" $ do
   model <- runIO nullModel
 
-  with (pure (makeApp model Nothing Nothing)) $ do
+  with (makeApp testConfig model Nothing Nothing) $ do
 
     describe "GET /health" $ do
       it "returns 200" $
