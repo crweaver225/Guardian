@@ -1,3 +1,4 @@
+{-# LANGUAGE LambdaCase #-}
 {-# OPTIONS_GHC -Wno-unrecognised-pragmas #-}
 {-# HLINT ignore "Use newtype instead of data" #-}
 module Proxy.Types
@@ -9,6 +10,11 @@ module Proxy.Types
   , Verdict (..)
   , FilterResult (..)
   , ScreeningResult (..)
+  , ChatTemplate (..)
+  , ChatRole (..)
+  , ChatMessage (..)
+  , ChatRequest (..)
+  , ChatResponse (..)
   , verdictText
   , screeningResultText
   ) where
@@ -136,10 +142,105 @@ data AuditRecord = AuditRecord
   , recordCodeGuardResult  :: Maybe Text
   , recordReasoningTrace   :: Maybe Text  -- <think> trace extracted from model output
   , recordJudgeResult      :: Maybe Text  -- Gate 5 LLM judge verdict
+  , recordMessageCount     :: Maybe Int   -- number of turns for /chat requests
   } deriving (Show, Eq, Generic)
 
 instance ToJSON AuditRecord where
   toJSON = genericToJSON snakeOptions { fieldLabelModifier = drop 6 . camelTo2 '_' }
+
+-- ---------------------------------------------------------------------------
+-- Chat types (Phase 12)
+-- ---------------------------------------------------------------------------
+
+-- | Which model family's special tokens to use when formatting chat turns.
+data ChatTemplate
+  = DeepSeekR1   -- ^ DeepSeek-R1 and its distills (Qwen / Llama base)
+  | Llama3       -- ^ Meta Llama 3.x instruction-tuned models
+  | Phi4         -- ^ Microsoft Phi-4 Reasoning
+  deriving (Show, Eq)
+
+instance FromJSON ChatTemplate where
+  parseJSON = withText "ChatTemplate" $ \case
+    "deepseek-r1" -> pure DeepSeekR1
+    "llama3"      -> pure Llama3
+    "phi4"        -> pure Phi4
+    other         -> fail $ "Unknown chat_template: " <> T.unpack other
+                         <> " (supported: deepseek-r1, llama3, phi4)"
+
+instance ToJSON ChatTemplate where
+  toJSON DeepSeekR1 = "deepseek-r1"
+  toJSON Llama3     = "llama3"
+  toJSON Phi4       = "phi4"
+
+data ChatRole = RoleUser | RoleAssistant | RoleSystem
+  deriving (Show, Eq, Generic)
+
+instance FromJSON ChatRole where
+  parseJSON = withText "ChatRole" $ \case
+    "user"      -> pure RoleUser
+    "assistant" -> pure RoleAssistant
+    "system"    -> pure RoleSystem
+    other       -> fail $ "Unknown role: " <> T.unpack other
+
+instance ToJSON ChatRole where
+  toJSON RoleUser      = "user"
+  toJSON RoleAssistant = "assistant"
+  toJSON RoleSystem    = "system"
+
+data ChatMessage = ChatMessage
+  { chatRole    :: ChatRole
+  , chatContent :: Text
+  } deriving (Show, Eq, Generic)
+
+instance FromJSON ChatMessage where
+  parseJSON = withObject "ChatMessage" $ \o ->
+    ChatMessage <$> o .: "role" <*> o .: "content"
+
+instance ToJSON ChatMessage where
+  toJSON m = object [ "role" .= chatRole m, "content" .= chatContent m ]
+
+data ChatRequest = ChatRequest
+  { chatMessages      :: [ChatMessage]
+  , chatModel         :: Maybe Text
+  , chatMaxTokens     :: Maybe Int
+  , chatTemperature   :: Maybe Double
+  , chatIncludeReason :: Maybe Bool
+  , chatTemplateOverride :: Maybe ChatTemplate  -- overrides chat_template in config.yaml
+  } deriving (Show, Eq, Generic)
+
+instance FromJSON ChatRequest where
+  parseJSON = withObject "ChatRequest" $ \o ->
+    ChatRequest
+      <$> o .:  "messages"
+      <*> o .:? "model"
+      <*> o .:? "max_tokens"
+      <*> o .:? "temperature"
+      <*> o .:? "include_reasoning"
+      <*> o .:? "chat_template"
+
+instance ToJSON ChatRequest where
+  toJSON r = object
+    [ "messages"          .= chatMessages r
+    , "model"             .= chatModel r
+    , "max_tokens"        .= chatMaxTokens r
+    , "temperature"       .= chatTemperature r
+    , "include_reasoning" .= chatIncludeReason r
+    , "chat_template"     .= chatTemplateOverride r
+    ]
+
+data ChatResponse = ChatResponse
+  { chatResponseMessage :: ChatMessage
+  , chatReasoningTrace  :: Maybe Text
+  } deriving (Show, Eq, Generic)
+
+instance FromJSON ChatResponse where
+  parseJSON = withObject "ChatResponse" $ \o ->
+    ChatResponse <$> o .: "message" <*> o .:? "reasoning_trace"
+
+instance ToJSON ChatResponse where
+  toJSON r = object $
+    [ "message" .= chatResponseMessage r ]
+    <> maybe [] (\t -> ["reasoning_trace" .= t]) (chatReasoningTrace r)
 
 -- | A row in the agent_runs audit table.
 -- steps and termination are JSON Values — stored as TEXT in SQLite,

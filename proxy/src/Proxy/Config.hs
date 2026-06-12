@@ -17,7 +17,7 @@ import           System.Directory    (doesFileExist)
 import           System.Environment  (lookupEnv)
 import           Text.Read           (readMaybe)
 
-import           Proxy.ChatTemplate  (ChatTemplate)
+import           Proxy.Types         (ChatTemplate (..))
 import           Proxy.Classifier    (Classifier, loadClassifier)
 import qualified Proxy.CodeGuard     as CG
 import           Proxy.CodeGuard     (CodeGuardConfig (..))
@@ -41,21 +41,22 @@ data ClassifierConfig = ClassifierConfig
   } deriving (Show)
 
 data Config = Config
-  { cfgPort              :: Int
-  , cfgModelServer       :: String
-  , cfgDbPath            :: FilePath
-  , cfgConfigPath        :: FilePath
-  , cfgFilterRules       :: [FilterRule]
-  , cfgClassifier        :: Maybe ClassifierConfig
-  , cfgToolExecutorUrl   :: Maybe String
-  , cfgMaxAgentIter      :: Int
-  , cfgHealthIntervalMs  :: Int
-  , cfgScreener          :: Maybe ScreenConfig
-  , cfgPreScreener       :: Maybe PreScreenConfig
-  , cfgCodeGuard         :: Maybe CodeGuardConfig
-  , cfgChatTemplate      :: Maybe ChatTemplate
-  , cfgReasoningJudge    :: Maybe JudgeConfig   -- Gate 5a: reasoning trace judge
-  , cfgAgentJudge        :: Maybe JudgeConfig   -- Gate 5b: agent action judge
+  { cfgPort                :: Int
+  , cfgModelServer         :: String
+  , cfgDbPath              :: FilePath
+  , cfgConfigPath          :: FilePath
+  , cfgFilterRules         :: [FilterRule]
+  , cfgClassifier          :: Maybe ClassifierConfig
+  , cfgToolExecutorUrl     :: Maybe String
+  , cfgMaxAgentIter        :: Int
+  , cfgHealthIntervalMs    :: Int
+  , cfgScreener            :: Maybe ScreenConfig
+  , cfgPreScreener         :: Maybe PreScreenConfig
+  , cfgCodeGuard           :: Maybe CodeGuardConfig
+  , cfgChatTemplate        :: Maybe ChatTemplate
+  , cfgReasoningJudge      :: Maybe JudgeConfig   -- Gate 5a: reasoning trace judge
+  , cfgAgentJudge          :: Maybe JudgeConfig   -- Gate 5b: agent action judge
+  , cfgDefaultSystemPrompt :: Maybe Text          -- prepended to every /chat request
   } deriving (Show)
 
 -- ---------------------------------------------------------------------------
@@ -76,15 +77,16 @@ instance FromJSON AgentYaml where
       <*> o .:? "health_interval_ms" .!= 5000
 
 data FilterConfig = FilterConfig
-  { filterConfigRules          :: [FilterRule]
-  , filterConfigClassifier     :: Maybe ClassifierYaml
-  , filterConfigAgent          :: Maybe AgentYaml
-  , filterConfigScreener       :: Maybe ScreenerYaml
-  , filterConfigPreScreener    :: Maybe PreScreenerYaml
-  , filterConfigCodeGuard      :: Maybe CodeGuardYaml
-  , filterConfigChatTemplate   :: Maybe ChatTemplate
-  , filterConfigReasoningJudge :: Maybe JudgeYaml
-  , filterConfigAgentJudge     :: Maybe JudgeYaml
+  { filterConfigRules               :: [FilterRule]
+  , filterConfigClassifier          :: Maybe ClassifierYaml
+  , filterConfigAgent               :: Maybe AgentYaml
+  , filterConfigScreener            :: Maybe ScreenerYaml
+  , filterConfigPreScreener         :: Maybe PreScreenerYaml
+  , filterConfigCodeGuard           :: Maybe CodeGuardYaml
+  , filterConfigChatTemplate        :: Maybe ChatTemplate
+  , filterConfigReasoningJudge      :: Maybe JudgeYaml
+  , filterConfigAgentJudge          :: Maybe JudgeYaml
+  , filterConfigDefaultSystemPrompt :: Maybe Text
   }
 
 instance FromJSON FilterConfig where
@@ -99,6 +101,7 @@ instance FromJSON FilterConfig where
       <*> o .:? "chat_template"
       <*> o .:? "reasoning_judge"
       <*> o .:? "agent_judge"
+      <*> o .:? "default_system_prompt"
 
 data ScreenerYaml = ScreenerYaml
   { syUrl  :: String
@@ -179,21 +182,22 @@ loadConfig = do
       mrj  = filterConfigReasoningJudge fc >>= parseJudgeYaml
       maj  = filterConfigAgentJudge     fc >>= parseJudgeYaml
   pure Config
-    { cfgPort             = port
-    , cfgModelServer      = modelSrv
-    , cfgDbPath           = dbPath
-    , cfgConfigPath       = rulesPath
-    , cfgFilterRules      = filterConfigRules fc
-    , cfgClassifier       = mClf
-    , cfgToolExecutorUrl  = ay >>= ayToolExecutorUrl
-    , cfgMaxAgentIter     = maybe 10   ayMaxIterations    ay
-    , cfgHealthIntervalMs = maybe 5000 ayHealthIntervalMs ay
-    , cfgScreener         = msc
-    , cfgPreScreener      = mpsc
-    , cfgCodeGuard        = mcg
-    , cfgChatTemplate     = filterConfigChatTemplate fc
-    , cfgReasoningJudge   = mrj
-    , cfgAgentJudge       = maj
+    { cfgPort                = port
+    , cfgModelServer         = modelSrv
+    , cfgDbPath              = dbPath
+    , cfgConfigPath          = rulesPath
+    , cfgFilterRules         = filterConfigRules fc
+    , cfgClassifier          = mClf
+    , cfgToolExecutorUrl     = ay >>= ayToolExecutorUrl
+    , cfgMaxAgentIter        = maybe 10   ayMaxIterations    ay
+    , cfgHealthIntervalMs    = maybe 5000 ayHealthIntervalMs ay
+    , cfgScreener            = msc
+    , cfgPreScreener         = mpsc
+    , cfgCodeGuard           = mcg
+    , cfgChatTemplate        = filterConfigChatTemplate fc
+    , cfgReasoningJudge      = mrj
+    , cfgAgentJudge          = maj
+    , cfgDefaultSystemPrompt = filterConfigDefaultSystemPrompt fc
     }
 
 readFilterRules :: FilePath -> IO [FilterRule]
@@ -215,13 +219,13 @@ loadFilterConfig :: FilePath -> IO FilterConfig
 loadFilterConfig path = do
   exists <- doesFileExist path
   if not exists
-    then pure (FilterConfig [] Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing)
+    then pure (FilterConfig [] Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing)
     else do
       result <- Yaml.decodeFileEither path
       case result of
         Left err -> do
           putStrLn $ "Warning: filter config parse error: " <> Yaml.prettyPrintParseException err
-          pure (FilterConfig [] Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing)
+          pure (FilterConfig [] Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing)
         Right fc -> pure fc
 
 parseScreenerYaml :: ScreenerYaml -> Maybe ScreenConfig

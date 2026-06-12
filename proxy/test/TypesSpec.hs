@@ -78,7 +78,7 @@ spec = describe "Proxy.Types" $ do
       let r = AuditRecord
                 "uuid-1" "2025-01-01T00:00:00Z"
                 "hello" Nothing Nothing Nothing Nothing Nothing
-                Nothing Nothing Nothing Nothing Nothing Nothing Nothing
+                Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing
       encode r `shouldNotBe` ""
 
   describe "StreamToken" $ do

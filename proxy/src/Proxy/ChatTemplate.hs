@@ -1,30 +1,13 @@
 {-# LANGUAGE LambdaCase #-}
 module Proxy.ChatTemplate
-  ( ChatTemplate (..)
-  , applyChatTemplate
+  ( applyChatTemplate
+  , formatMessages
   ) where
 
-import           Data.Aeson (FromJSON (..), withText)
-import           Data.Text  (Text)
+import           Data.Text   (Text)
+import qualified Data.Text   as T
 
--- | Supported chat templates for reasoning-model prompts.
---
--- Each variant encodes the special tokens used by a model family to delimit
--- user and assistant turns, plus the @<think>@ primer that primes the model
--- to start its reasoning trace before emitting the final answer.
-data ChatTemplate
-  = DeepSeekR1   -- ^ DeepSeek-R1 and its distills (Qwen / Llama base)
-  | Llama3       -- ^ Meta Llama 3.x instruction-tuned models
-  | Phi4         -- ^ Microsoft Phi-4 Reasoning
-  deriving (Show, Eq)
-
-instance FromJSON ChatTemplate where
-  parseJSON = withText "ChatTemplate" $ \case
-    "deepseek-r1" -> pure DeepSeekR1
-    "llama3"      -> pure Llama3
-    "phi4"        -> pure Phi4
-    other         -> fail $ "Unknown chat_template: " <> show other
-                         <> " (supported: deepseek-r1, llama3, phi4)"
+import           Proxy.Types (ChatMessage (..), ChatRole (..), ChatTemplate (..))
 
 -- | Wrap a raw user prompt in the template format expected by the model,
 -- ending with the @<think>@ primer so the model's response begins
@@ -38,3 +21,51 @@ applyChatTemplate Llama3 p =
   <> "<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n<think>\n"
 applyChatTemplate Phi4 p =
   "<|user|>\n" <> p <> "<|end|>\n<|assistant|>\n<think>\n"
+
+-- | Format a multi-turn message list into the flat text prompt expected by
+-- the model.
+--
+-- When @reasoning@ is 'True' the assistant primer includes @\<think\>@ so the
+-- model begins a chain-of-thought trace (same behaviour as 'applyChatTemplate'
+-- / the @\/reason@ endpoint).  When 'False' only the bare assistant turn
+-- header is appended so the model answers directly — this is the default for
+-- @\/chat@ requests where the caller has not set @include_reasoning: true@.
+formatMessages :: ChatTemplate -> Bool -> [ChatMessage] -> Text
+formatMessages DeepSeekR1 reasoning msgs =
+  T.concat (map fmtDR1 msgs) <> primer
+  where
+    primer = if reasoning
+               then "<｜Assistant｜>\n<think>\n"
+               else "<｜Assistant｜>\n"
+    fmtDR1 msg = case chatRole msg of
+      RoleSystem    -> "<｜User｜>" <> chatContent msg <> "<｜end▁of▁sentence｜>"
+      RoleUser      -> "<｜User｜>" <> chatContent msg <> "<｜end▁of▁sentence｜>"
+      RoleAssistant -> "<｜Assistant｜>" <> chatContent msg <> "<｜end▁of▁sentence｜>"
+
+formatMessages Llama3 reasoning msgs =
+  "<|begin_of_text|>" <> T.concat (map fmtL3 msgs) <> primer
+  where
+    primer = if reasoning
+               then "<|start_header_id|>assistant<|end_header_id|>\n\n<think>\n"
+               else "<|start_header_id|>assistant<|end_header_id|>\n\n"
+    fmtL3 msg = case chatRole msg of
+      RoleSystem    ->
+        "<|start_header_id|>system<|end_header_id|>\n\n"
+        <> chatContent msg <> "<|eot_id|>"
+      RoleUser      ->
+        "<|start_header_id|>user<|end_header_id|>\n\n"
+        <> chatContent msg <> "<|eot_id|>"
+      RoleAssistant ->
+        "<|start_header_id|>assistant<|end_header_id|>\n\n"
+        <> chatContent msg <> "<|eot_id|>"
+
+formatMessages Phi4 reasoning msgs =
+  T.concat (map fmtP4 msgs) <> primer
+  where
+    primer = if reasoning
+               then "<|assistant|>\n<think>\n"
+               else "<|assistant|>\n"
+    fmtP4 msg = case chatRole msg of
+      RoleSystem    -> "<|system|>\n"    <> chatContent msg <> "<|end|>\n"
+      RoleUser      -> "<|user|>\n"      <> chatContent msg <> "<|end|>\n"
+      RoleAssistant -> "<|assistant|>\n" <> chatContent msg <> "<|end|>\n"

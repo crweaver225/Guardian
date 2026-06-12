@@ -28,6 +28,7 @@ record rid ts =
     , recordCodeGuardResult  = Nothing
     , recordReasoningTrace   = Nothing
     , recordJudgeResult      = Nothing
+    , recordMessageCount     = Nothing
     }
 
 spec :: Spec
@@ -159,6 +160,29 @@ spec = describe "Proxy.Audit" $ do
       insertAuditRecord conn (record "id-1" "2025-01-01T00:00:00Z")
       rows <- queryAuditRecords conn 10
       recordReasoningTrace (head rows) `shouldBe` Nothing
+      close conn
+
+    it "stores message_count when present" $ do
+      conn <- initDb ":memory:"
+      let r = (record "id-1" "2025-01-01T00:00:00Z") { recordMessageCount = Just 3 }
+      insertAuditRecord conn r
+      rows <- queryAuditRecords conn 10
+      recordMessageCount (head rows) `shouldBe` Just 3
+      close conn
+
+    it "stores NULL for message_count when not set" $ do
+      conn <- initDb ":memory:"
+      insertAuditRecord conn (record "id-1" "2025-01-01T00:00:00Z")
+      rows <- queryAuditRecords conn 10
+      recordMessageCount (head rows) `shouldBe` Nothing
+      close conn
+
+    it "stores message_count = 1 for a single-turn /chat request" $ do
+      conn <- initDb ":memory:"
+      let r = (record "id-1" "2025-01-01T00:00:00Z") { recordMessageCount = Just 1 }
+      insertAuditRecord conn r
+      rows <- queryAuditRecords conn 10
+      recordMessageCount (head rows) `shouldBe` Just 1
       close conn
 
   describe "queryAuditRecords" $ do

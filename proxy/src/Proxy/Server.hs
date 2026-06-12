@@ -29,7 +29,7 @@ import           Servant
 import           Servant.Types.SourceT      (SourceT (..), StepT (..))
 
 import           Proxy.Admin                (AdminAPI, adminServer)
-import           Proxy.ChatTemplate         (applyChatTemplate)
+import           Proxy.ChatTemplate         (applyChatTemplate, formatMessages)
 import           Proxy.ReasoningParser      (parseReasoning)
 import           Proxy.Agent                (AgentRequest (..), AgentResponse (..),
                                              runAgent)
@@ -53,6 +53,8 @@ import           Proxy.Sandbox              (mkSandbox)
 import           Proxy.Screen               (ScreenConfig (..), Screener,
                                              applyScreeningPolicy)
 import           Proxy.Types                (AgentAuditRecord (..), AuditRecord (..),
+                                             ChatMessage (..), ChatRequest (..),
+                                             ChatResponse (..), ChatRole (..),
                                              FilterResult (..), ModelRequest (..),
                                              ModelResponse (..), ScreeningResult (..),
                                              StreamToken (..), Verdict (..),
@@ -62,6 +64,7 @@ type ProxyAPI
   =    "complete"                :> ReqBody '[JSON] ModelRequest :> Post '[JSON] ModelResponse
   :<|> "complete" :> "stream"    :> ReqBody '[JSON] ModelRequest :> StreamPost NewlineFraming JSON (SourceT IO StreamToken)
   :<|> "reason"                  :> ReqBody '[JSON] ModelRequest :> Post '[JSON] ModelResponse
+  :<|> "chat"                    :> ReqBody '[JSON] ChatRequest  :> Post '[JSON] ChatResponse
   :<|> "agent"                   :> ReqBody '[JSON] AgentRequest :> Post '[JSON] AgentResponse
   :<|> "health"                  :> Get  '[JSON] Text
   :<|> "audit"                   :> QueryParam "limit" Int :> Get '[JSON] [AuditRecord]
@@ -101,6 +104,7 @@ proxyServer cfg conn mgr mScreener mPreScreener inferStatus toolStatus
   =    handleComplete       cfg conn mgr mScreener mPreScreener inferStatus
   :<|> handleCompleteStream cfg conn mgr mScreener mPreScreener inferStatus
   :<|> handleReason         cfg conn mgr mScreener mPreScreener inferStatus
+  :<|> handleChat           cfg conn mgr mScreener mPreScreener inferStatus
   :<|> handleAgent          cfg conn mgr                        inferStatus toolStatus
   :<|> handleHealth
   :<|> handleAudit conn
@@ -160,15 +164,30 @@ handleComplete cfg conn mgr mScreener mPreScreener inferStatus req = do
     Healthy  -> do
       entryId   <- liftIO nextRandom
       startTime <- liftIO getCurrentTime
+      runCompletePipeline cfg conn mgr mScreener mPreScreener
+        entryId startTime req (prompt req) Nothing
 
-      -- Gate 1: PromptGuard pre-screen
-      mPreScreen <- liftIO $ runPreScreener mPreScreener (prompt req)
+-- | Shared gate pipeline used by both /complete and /chat.
+-- @gatePrompt@ is the text evaluated by safety gates AND stored in the audit
+-- log.  For /complete it is the full formatted prompt; for /chat it is the
+-- last user message only — so gates never re-scan conversation history.
+-- @mMsgCount@ is the number of chat turns, or Nothing for /complete.
+runCompletePipeline
+  :: Config -> Connection -> Manager -> Maybe Screener -> Maybe PreScreener
+  -> UUID -> UTCTime
+  -> ModelRequest  -- ^ the actual request forwarded to the model (may include full history)
+  -> Text          -- ^ text evaluated by gates and stored in audit log
+  -> Maybe Int     -- ^ message count (for /chat requests)
+  -> Handler ModelResponse
+runCompletePipeline cfg conn mgr mScreener mPreScreener entryId startTime req gatePrompt mMsgCount = do
+      -- Gate 1: PromptGuard pre-screen (evaluates new input only, not full history)
+      mPreScreen <- liftIO $ runPreScreener mPreScreener gatePrompt
       let preVerdict = case (mPreScreen, cfgPreScreener cfg) of
             (Just psr, Just psc) -> applyPreScreeningPolicy (pscMode psc) psr
             _                    -> Pass
       case preVerdict of
         Block -> do
-          liftIO $ writeAudit conn entryId startTime req Nothing Nothing Nothing mPreScreen Nothing Nothing Nothing
+          liftIO $ writeAudit conn entryId startTime gatePrompt req Nothing Nothing Nothing mPreScreen Nothing Nothing Nothing mMsgCount
           throwError err403
             { errBody = encode $ object
                 [ "reason"  .= ("prompt_blocked_by_prescreener" :: Text)
@@ -176,11 +195,12 @@ handleComplete cfg conn mgr mScreener mPreScreener inferStatus req = do
                 ]
             }
         _ -> do
-          -- Gate 2: filter rules (regex / ML classifier)
-          let filterResult = applyFilters cfg req
+          -- Gate 2: filter rules — run against new input only, not accumulated history
+          let gateReq     = req { prompt = gatePrompt }
+              filterResult = applyFilters cfg gateReq
           case frVerdict filterResult of
             Block -> do
-              liftIO $ writeAudit conn entryId startTime req Nothing (Just filterResult) Nothing mPreScreen Nothing Nothing Nothing
+              liftIO $ writeAudit conn entryId startTime gatePrompt req Nothing (Just filterResult) Nothing mPreScreen Nothing Nothing Nothing mMsgCount
               throwError err403
                 { errBody = encode $ object
                     [ "rule_id"     .= frRuleId filterResult
@@ -191,7 +211,7 @@ handleComplete cfg conn mgr mScreener mPreScreener inferStatus req = do
               result <- liftIO $ forwardToModelServer mgr (cfgModelServer cfg) req
               case result of
                 Left err -> do
-                  liftIO $ writeAudit conn entryId startTime req Nothing (Just filterResult) Nothing mPreScreen Nothing Nothing Nothing
+                  liftIO $ writeAudit conn entryId startTime gatePrompt req Nothing (Just filterResult) Nothing mPreScreen Nothing Nothing Nothing mMsgCount
                   throwError err503 { errBody = LBS.pack err }
                 Right resp -> do
                   let (mTrace, answer) = parseReasoning (responseText resp)
@@ -208,8 +228,8 @@ handleComplete cfg conn mgr mScreener mPreScreener inferStatus req = do
                       mJudgeText = case (mTrace, cfgReasoningJudge cfg) of
                         (Just _, Just jc) -> Just (judgeResultText (jcMode jc) judgeResult)
                         _                 -> Nothing
-                  -- Gate 3: LLaMA Guard post-screen (on the answer only)
-                  mScreen <- liftIO $ runScreener mScreener (prompt req) answer
+                  -- Gate 3: LLaMA Guard — evaluates new input + new response only
+                  mScreen <- liftIO $ runScreener mScreener gatePrompt answer
                   let screenVerdict = case (mScreen, cfgScreener cfg) of
                         (Just sr, Just sc) -> applyScreeningPolicy (scMode sc) sr
                         _                  -> Pass
@@ -218,7 +238,7 @@ handleComplete cfg conn mgr mScreener mPreScreener inferStatus req = do
                       cgVerdict  = case cfgCodeGuard cfg of
                         Just cgc -> applyCodeGuardPolicy (cgcMode cgc) cgResult
                         Nothing  -> Pass
-                  liftIO $ writeAudit conn entryId startTime req (Just answer) (Just filterResult) mScreen mPreScreen (Just cgResult) mTrace mJudgeText
+                  liftIO $ writeAudit conn entryId startTime gatePrompt req (Just answer) (Just filterResult) mScreen mPreScreen (Just cgResult) mTrace mJudgeText mMsgCount
                   case judgeVerdict of
                     Block -> throwError err403
                       { errBody = encode $ object
@@ -263,7 +283,7 @@ handleCompleteStream cfg conn mgr mScreener mPreScreener inferStatus req = do
             _                    -> Pass
       case preVerdict of
         Block -> do
-          liftIO $ writeAudit conn entryId startTime req Nothing Nothing Nothing mPreScreen Nothing Nothing Nothing
+          liftIO $ writeAudit conn entryId startTime (prompt req) req Nothing Nothing Nothing mPreScreen Nothing Nothing Nothing Nothing
           throwError err403
             { errBody = encode $ object
                 [ "reason"  .= ("prompt_blocked_by_prescreener" :: Text)
@@ -274,7 +294,7 @@ handleCompleteStream cfg conn mgr mScreener mPreScreener inferStatus req = do
           let filterResult = applyFilters cfg req
           case frVerdict filterResult of
             Block -> do
-              liftIO $ writeAudit conn entryId startTime req Nothing (Just filterResult) Nothing mPreScreen Nothing Nothing Nothing
+              liftIO $ writeAudit conn entryId startTime (prompt req) req Nothing (Just filterResult) Nothing mPreScreen Nothing Nothing Nothing Nothing
               throwError err403
                 { errBody = encode $ object
                     [ "rule_id"     .= frRuleId filterResult
@@ -291,7 +311,7 @@ handleCompleteStream cfg conn mgr mScreener mPreScreener inferStatus req = do
               result <- liftIO $ try @SomeException (responseOpen httpReq mgr)
               case result of
                 Left _ -> do
-                  liftIO $ writeAudit conn entryId startTime req Nothing (Just filterResult) Nothing mPreScreen Nothing Nothing Nothing
+                  liftIO $ writeAudit conn entryId startTime (prompt req) req Nothing (Just filterResult) Nothing mPreScreen Nothing Nothing Nothing Nothing
                   throwError err503 { errBody = "Model server unreachable" }
                 Right resp -> do
                   chan     <- liftIO newChan
@@ -311,20 +331,77 @@ handleCompleteStream cfg conn mgr mScreener mPreScreener inferStatus req = do
                                   trace answer
                           pure (Just (judgeResultText (jcMode jc) jr))
                         _ -> pure Nothing
-                      writeAudit conn entryId startTime req (Just (ssFullBuf st)) (Just filterResult)
-                                 (ssScreenResult st) mPreScreen (Just cgr) mTrace mJudgeText
+                      writeAudit conn entryId startTime (prompt req) req (Just (ssFullBuf st)) (Just filterResult)
+                                 (ssScreenResult st) mPreScreen (Just cgr) mTrace mJudgeText Nothing
                   return (chanSource chan)
 
 handleReason
   :: Config -> Connection -> Manager -> Maybe Screener -> Maybe PreScreener
   -> TVar HealthStatus -> ModelRequest -> Handler ModelResponse
-handleReason cfg conn mgr mScreener mPreScreener inferStatus req =
-  case cfgChatTemplate cfg of
-    Nothing -> throwError err501
-      { errBody = "chat_template not set in config.yaml — required for /reason" }
-    Just tmpl ->
-      let req' = req { prompt = applyChatTemplate tmpl (prompt req) }
-      in handleComplete cfg conn mgr mScreener mPreScreener inferStatus req'
+handleReason cfg conn mgr mScreener mPreScreener inferStatus req = do
+  status <- liftIO $ readTVarIO inferStatus
+  case status of
+    Degraded -> throwError err503 { errBody = "Inference server unavailable" }
+    Healthy  ->
+      case cfgChatTemplate cfg of
+        Nothing -> throwError err501
+          { errBody = "chat_template not set in config.yaml — required for /reason" }
+        Just tmpl -> do
+          entryId   <- liftIO nextRandom
+          startTime <- liftIO getCurrentTime
+          let req' = req { prompt = applyChatTemplate tmpl (prompt req) }
+          runCompletePipeline cfg conn mgr mScreener mPreScreener
+            entryId startTime req' (prompt req) Nothing
+
+-- | POST /chat — accepts an OpenAI-compatible messages array, formats it
+-- with the configured chat template, runs all five safety gates, and returns
+-- a structured @ChatResponse@.
+handleChat
+  :: Config -> Connection -> Manager -> Maybe Screener -> Maybe PreScreener
+  -> TVar HealthStatus -> ChatRequest -> Handler ChatResponse
+handleChat cfg conn mgr mScreener mPreScreener inferStatus chatReq = do
+  status <- liftIO $ readTVarIO inferStatus
+  case status of
+    Degraded -> throwError err503 { errBody = "Inference server unavailable" }
+    Healthy  -> do
+      let effectiveTmpl = case chatTemplateOverride chatReq of
+                            Just t  -> Just t
+                            Nothing -> cfgChatTemplate cfg
+      case effectiveTmpl of
+        Nothing -> throwError err501
+          { errBody = "chat_template not set — provide it in the request body or config.yaml" }
+        Just tmpl -> do
+          let msgs = chatMessages chatReq
+          -- Validate: non-empty messages, last must be user
+          when (null msgs) $
+            throwError err400 { errBody = encode $ object
+              [ "reason" .= ("messages list must not be empty" :: Text) ] }
+          case chatRole (last msgs) of
+            RoleUser -> pure ()
+            _ -> throwError err422 { errBody = encode $ object
+              [ "reason" .= ("last message must have role: user" :: Text) ] }
+          -- Prepend default system prompt if configured
+          let msgsWithSystem = case cfgDefaultSystemPrompt cfg of
+                Nothing  -> msgs
+                Just sys -> ChatMessage RoleSystem sys : msgs
+          let reasoning       = chatIncludeReason chatReq == Just True
+              formattedPrompt = formatMessages tmpl reasoning msgsWithSystem
+          let lastUserMsg     = chatContent (last msgs)
+              modelReq = ModelRequest
+                { prompt           = formattedPrompt
+                , model            = chatModel chatReq
+                , maxTokens        = chatMaxTokens chatReq
+                , temperature      = chatTemperature chatReq
+                , includeReasoning = chatIncludeReason chatReq
+                }
+          entryId   <- liftIO nextRandom
+          startTime <- liftIO getCurrentTime
+          resp <- runCompletePipeline cfg conn mgr mScreener mPreScreener
+                    entryId startTime modelReq lastUserMsg (Just (length msgs))
+          pure ChatResponse
+            { chatResponseMessage = ChatMessage RoleAssistant (responseText resp)
+            , chatReasoningTrace  = responseReasoning resp
+            }
 
 handleAgent
   :: Config
@@ -527,11 +604,11 @@ chanSource chan = SourceT $ \k -> k (step chan)
         Just t  -> return $ Yield t (step c)
 
 writeAudit
-  :: Connection -> UUID -> UTCTime -> ModelRequest
+  :: Connection -> UUID -> UTCTime -> Text -> ModelRequest
   -> Maybe Text -> Maybe FilterResult -> Maybe ScreeningResult
   -> Maybe PreScreenResult -> Maybe CodeGuardResult -> Maybe Text
-  -> Maybe Text -> IO ()
-writeAudit conn entryId startTime req mResponse mFilter mScreen mPreScreen mCodeGuard mTrace mJudgeResult = do
+  -> Maybe Text -> Maybe Int -> IO ()
+writeAudit conn entryId startTime auditPrompt req mResponse mFilter mScreen mPreScreen mCodeGuard mTrace mJudgeResult mMsgCount = do
   endTime <- getCurrentTime
   let latencyMs      = round (realToFrac (diffUTCTime endTime startTime) * 1000 :: Double)
       ts             = T.pack $ formatTime defaultTimeLocale "%Y-%m-%dT%H:%M:%S%QZ" startTime
@@ -543,7 +620,7 @@ writeAudit conn entryId startTime req mResponse mFilter mScreen mPreScreen mCode
   insertAuditRecord conn AuditRecord
     { recordId               = toText entryId
     , recordTimestamp        = ts
-    , recordPrompt           = prompt req
+    , recordPrompt           = auditPrompt
     , recordModel            = model req
     , recordMaxTokens        = maxTokens req
     , recordTemperature      = temperature req
@@ -556,6 +633,7 @@ writeAudit conn entryId startTime req mResponse mFilter mScreen mPreScreen mCode
     , recordCodeGuardResult  = cgText
     , recordReasoningTrace   = mTrace
     , recordJudgeResult      = mJudgeResult
+    , recordMessageCount     = mMsgCount
     }
 
 writeAgentAudit :: Connection -> UUID -> UTCTime -> AgentRequest -> AgentResponse -> IO ()

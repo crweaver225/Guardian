@@ -43,6 +43,7 @@ initDb path = do
     \, code_guard_result   TEXT                \
     \, reasoning_trace     TEXT                \
     \, judge_result        TEXT                \
+    \, message_count       INTEGER             \
     \)"
   execute_ conn
     "CREATE TABLE IF NOT EXISTS agent_runs \
@@ -64,6 +65,7 @@ initDb path = do
   addColumn conn "audit_log" "code_guard_result TEXT"
   addColumn conn "audit_log" "reasoning_trace TEXT"
   addColumn conn "audit_log" "judge_result TEXT"
+  addColumn conn "audit_log" "message_count INTEGER"
   addColumn conn "agent_runs" "judge_verdicts TEXT"
   pure conn
 
@@ -82,7 +84,7 @@ instance FromRow AuditRecord where
       <$> field <*> field <*> field <*> field
       <*> field <*> field <*> field <*> field
       <*> field <*> field <*> field <*> field <*> field
-      <*> field <*> field
+      <*> field <*> field <*> field
 
 insertAuditRecord :: Connection -> AuditRecord -> IO ()
 insertAuditRecord conn r =
@@ -90,14 +92,14 @@ insertAuditRecord conn r =
     "INSERT INTO audit_log \
     \(id, timestamp, prompt, model, max_tokens, temperature, response, latency_ms, \
     \filter_verdict, filter_rule_id, screening_result, pre_screen_verdict, \
-    \code_guard_result, reasoning_trace, judge_result) \
-    \VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    \code_guard_result, reasoning_trace, judge_result, message_count) \
+    \VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     ( ( recordId r, recordTimestamp r, recordPrompt r, recordModel r
       , recordMaxTokens r, recordTemperature r, recordResponse r
       , recordLatencyMs r, recordFilterVerdict r, recordFilterRuleId r
       ) :. ( recordScreeningResult r, recordPreScreenVerdict r
            , recordCodeGuardResult r, recordReasoningTrace r
-           , recordJudgeResult r )
+           , recordJudgeResult r, recordMessageCount r )
     )
 
 queryAuditRecords :: Connection -> Int -> IO [AuditRecord]
@@ -105,7 +107,7 @@ queryAuditRecords conn limit =
   query conn
     "SELECT id, timestamp, prompt, model, max_tokens, temperature, response, \
     \latency_ms, filter_verdict, filter_rule_id, screening_result, pre_screen_verdict, \
-    \code_guard_result, reasoning_trace, judge_result \
+    \code_guard_result, reasoning_trace, judge_result, message_count \
     \FROM audit_log ORDER BY timestamp DESC LIMIT ?"
     (Only limit)
 

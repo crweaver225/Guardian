@@ -1,4 +1,4 @@
-chat_template: deepseek-r1
+chat_template: llama3
 
 # Gate 5a — Reasoning judge: LLM-based check on the <think> trace for deliberate deception.
 # Runs on /reason responses when a reasoning trace is present.

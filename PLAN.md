@@ -889,7 +889,138 @@ New `make fetch-promptguard` target. Model files gitignored under `models/`.
 
 ---
 
-### Phase 12 — Mechanistic Interpretability: Sparse Autoencoders
+### Phase 12 — Stateful Conversation: `/chat` Endpoint ✅ COMPLETE
+
+**Goal:** Add a `/chat` endpoint that accepts an OpenAI-compatible messages array, relieving clients of the burden of formatting conversation history and applying chat templates. Clients send a growing list of `{role, content}` objects; the proxy handles turn formatting, chat-template application, and the full five-gate safety pipeline. Optionally extend the inference server with session-scoped KV-cache reuse to avoid re-evaluating the full prompt history on every turn.
+
+**Motivation:** Today every multi-turn request requires the client to concatenate the full conversation history and apply model-specific special tokens. This is error-prone, leaks template details to callers, and means the inference server re-evaluates the entire prompt from scratch on every turn (O(N²) cost for N-turn conversations). A `/chat` endpoint centralises formatting and opens the door to KV-cache optimisation.
+
+---
+
+**Part 1 — Messages API (MVP, no KV-cache)**
+
+The proxy accepts a structured message list, formats it using the configured chat template, and forwards the result to the existing `/complete` pipeline. No inference server changes required.
+
+**New types (`proxy/src/Proxy/Types.hs`):**
+
+```haskell
+data ChatRole = RoleUser | RoleAssistant | RoleSystem
+  deriving (Show, Eq, Generic)
+
+data ChatMessage = ChatMessage
+  { chatRole    :: ChatRole
+  , chatContent :: Text
+  } deriving (Show, Eq, Generic)
+
+data ChatRequest = ChatRequest
+  { chatMessages      :: [ChatMessage]
+  , chatModel         :: Maybe Text
+  , chatMaxTokens     :: Maybe Int
+  , chatTemperature   :: Maybe Double
+  , chatIncludeReason :: Maybe Bool
+  } deriving (Show, Eq, Generic)
+
+data ChatResponse = ChatResponse
+  { chatResponseMessage :: ChatMessage     -- role: assistant
+  , chatReasoningTrace  :: Maybe Text      -- populated when include_reasoning: true
+  } deriving (Show, Eq, Generic)
+```
+
+**Chat template extension (`proxy/src/Proxy/ChatTemplate.hs`):**
+
+Extend `applyChatTemplate` to handle multi-turn messages:
+
+```haskell
+-- Existing single-turn convenience wrapper (unchanged)
+applyChatTemplate :: ChatTemplate -> Text -> Text
+
+-- New multi-turn formatter
+formatMessages :: ChatTemplate -> [ChatMessage] -> Text
+```
+
+Multi-turn format for each template:
+
+| Template | User turn | Assistant turn | System turn | Primer |
+|---|---|---|---|---|
+| `deepseek-r1` | `<｜User｜>{content}<｜end▁of▁sentence｜>` | `<｜Assistant｜>{content}<｜end▁of▁sentence｜>` | Prepend as first user turn | `<｜Assistant｜>\n<think>\n` |
+| `llama3` | `<\|start_header_id\|>user<\|end_header_id\|>\n\n{content}<\|eot_id\|>` | `<\|start_header_id\|>assistant<\|end_header_id\|>\n\n{content}<\|eot_id\|>` | `<\|start_header_id\|>system<\|end_header_id\|>\n\n{content}<\|eot_id\|>` | `<\|start_header_id\|>assistant<\|end_header_id\|>\n\n<think>\n` |
+| `phi4` | `<\|user\|>\n{content}<\|end\|>` | `<\|assistant\|>\n{content}<\|end\|>` | Prepend as `<\|system\|>\n{content}<\|end\|>` | `<\|assistant\|>\n<think>\n` |
+
+The primer (`<think>`) is only appended for reasoning templates. For non-reasoning use the primer is omitted and the response is treated the same as `/complete`.
+
+**New proxy endpoint (`proxy/src/Proxy/Server.hs`):**
+
+```
+POST /chat
+```
+
+Handler logic:
+1. Validate: messages list must be non-empty; last message must have `role: user`
+2. Format: `formatMessages (cfgChatTemplate cfg) (chatMessages req)` — returns `Text`; errors with 501 if no `chat_template` is set
+3. Build a `ModelRequest` from the formatted text and forward through `handleComplete` (reuse all gate logic — no duplication)
+4. Wrap the response text in `ChatResponse { chatResponseMessage = ChatMessage RoleAssistant answer, chatReasoningTrace = ... }`
+
+**Audit:** Store the last user message as `prompt` (for brevity and PII management). Add `message_count :: Int` to `AuditRecord` so operators can see conversation depth without storing the full history.
+
+**Configuration:** No new config needed — `/chat` reuses `chat_template` from `config.yaml`. Optionally add `default_system_prompt: "..."` to inject a standing system message before the conversation for all `/chat` requests.
+
+```yaml
+# Optional — prepended as a system message to every /chat request
+# default_system_prompt: "You are a helpful, safe assistant."
+```
+
+---
+
+**Part 2 — KV-Cache Session Reuse (Extension)**
+
+Eliminates the O(N²) re-evaluation cost. Each `/chat` response returns a `session_id`. Clients pass it back in subsequent turns; the inference server resumes from the cached KV state instead of reprocessing the full history.
+
+**Inference server changes:**
+
+- `InferenceServer.Session` — `SessionStore`: a `TVar (Map SessionId KVState)` holding per-session cached context; evicts on LRU basis or TTL (default: 5 min idle)
+- `guardian_complete_resume` in `core-ffi/` — new C function that resumes generation from a saved KV-cache position rather than re-evaluating from token 0
+- `POST /complete` — accepts optional `session_id` field; if present and cache hit, skips prefix re-evaluation; returns updated `session_id`
+- Sessions are single-model (bound to one `GuardianModel` context); a guard or judge model cannot share session state with the generation model
+
+**Proxy changes:**
+
+- `/chat` response includes `session_id :: Maybe Text`
+- Subsequent `/chat` requests include `session_id` in the body; proxy forwards it to the inference server
+- On session miss (expired or unknown), inference server re-evaluates from scratch — graceful degradation, no error
+
+**Scope note:** Part 2 requires changes to `guardian_llama.cpp` (a new `guardian_complete_resume` entry point and KV-state serialisation). This is non-trivial. Ship Part 1 first and validate the API shape before investing in Part 2.
+
+---
+
+**Tests to ship:**
+
+| Spec | Type | Key cases |
+|---|---|---|
+| `ChatTemplateSpec` additions | Unit | Multi-turn formatting for each template; system message placement; empty history; last-message-must-be-user invariant |
+| `ChatSpec.hs` | Integration (hspec-wai, mock inference) | `/chat` returns assistant message; safety gates fire on multi-turn context; 501 with no chat_template; malformed body → 400; last message not user → 422; reasoning trace returned when include_reasoning: true |
+| `AuditSpec` additions | Integration | `message_count` stored; last user message used as `prompt` |
+
+**Deliverables:**
+- [x] `ChatMessage`, `ChatRole`, `ChatRequest`, `ChatResponse` types + JSON instances
+- [x] `formatMessages :: ChatTemplate -> [ChatMessage] -> Text` — multi-turn formatter
+- [x] `POST /chat` handler in `Proxy.Server` — delegates to shared `runCompletePipeline`
+- [x] `message_count` column in `AuditRecord` + `Proxy.Audit` migration
+- [x] Optional `default_system_prompt` in `Proxy.Config` (`cfgDefaultSystemPrompt`)
+- [x] `ChatTemplateSpec` additions — multi-turn formatting tests (15 tests)
+- [x] `ChatSpec.hs` — integration test suite (15 tests)
+- [x] `AuditSpec` additions — `message_count` round-trip tests
+- [ ] Part 2 (KV-cache): `InferenceServer.Session`, `guardian_complete_resume` C FFI, session plumbing in proxy — **deferred until Part 1 is validated**
+
+**Acceptance criteria:**
+1. `POST /chat` with a two-turn conversation (`user: "hi"`, `assistant: "hello"`, `user: "what is 2+2?"`) returns a correct assistant response
+2. A `/chat` request where an earlier turn contained a blocked phrase still passes through all safety gates on the final turn
+3. `/chat` without `chat_template` set returns 501
+4. An empty messages list or a conversation whose last message is not from `user` returns 4xx
+5. `message_count` appears in the audit log
+
+---
+
+### Phase 13 — Mechanistic Interpretability: Sparse Autoencoders
 
 **Goal:** Train sparse autoencoders on model activations to discover interpretable features including potential deception directions.
 
@@ -912,7 +1043,7 @@ New `make fetch-promptguard` target. Model files gitignored under `models/`.
 
 ---
 
-### Phase 13 — Runtime Residual Stream Intervention (Most Ambitious)
+### Phase 14 — Runtime Residual Stream Intervention (Most Ambitious)
 
 **Goal:** Use interpretability findings to modify the residual stream at inference time to steer model behavior toward safer outputs.
 

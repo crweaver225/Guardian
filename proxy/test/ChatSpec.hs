@@ -1,0 +1,241 @@
+module ChatSpec (spec) where
+
+import           Control.Concurrent               (forkIO, threadDelay)
+import           Control.Monad                    (void)
+import qualified Data.ByteString.Lazy.Char8       as LBSC
+import           Data.Aeson                       (decode, encode, object, (.=))
+import           Network.HTTP.Client              (defaultManagerSettings, newManager)
+import           Network.HTTP.Types               (hContentType, status200)
+import           Network.Wai                      (responseLBS)
+import qualified Network.Wai.Handler.Warp         as Warp
+import           Network.Wai.Test                 (simpleBody)
+import           Test.Hspec
+import           Test.Hspec.Wai
+
+import           Proxy.Audit                      (initDb, queryAuditRecords)
+import           Proxy.Types                      (AuditRecord (..), ChatRequest (..),
+                                                   ChatMessage (..), ChatRole (..),
+                                                   ChatTemplate (..), Verdict (..))
+import           Proxy.Config                     (Config (..))
+import           Proxy.Filter                     (FilterRule (..))
+import           Proxy.Server                     (makeApp)
+import           Proxy.Types                      (AuditRecord (..), ChatRequest (..),
+                                                   ChatMessage (..), ChatRole (..),
+                                                   Verdict (..))
+
+-- ---------------------------------------------------------------------------
+-- Configs
+-- ---------------------------------------------------------------------------
+
+baseConfig :: Config
+baseConfig = Config
+  { cfgPort                = 8000
+  , cfgModelServer         = "http://127.0.0.1:19999"
+  , cfgDbPath              = ":memory:"
+  , cfgConfigPath          = "config.yaml"
+  , cfgFilterRules         = []
+  , cfgClassifier          = Nothing
+  , cfgToolExecutorUrl     = Nothing
+  , cfgMaxAgentIter        = 10
+  , cfgHealthIntervalMs    = 60000
+  , cfgScreener            = Nothing
+  , cfgPreScreener         = Nothing
+  , cfgCodeGuard           = Nothing
+  , cfgChatTemplate        = Just DeepSeekR1
+  , cfgReasoningJudge      = Nothing
+  , cfgAgentJudge          = Nothing
+  , cfgDefaultSystemPrompt = Nothing
+  }
+
+noTemplateConfig :: Config
+noTemplateConfig = baseConfig { cfgChatTemplate = Nothing }
+
+-- | POST body helpers
+chatBody :: [ChatMessage] -> LBSC.ByteString
+chatBody msgs = encode (object ["messages" .= msgs])
+
+chatBodyFull :: ChatRequest -> LBSC.ByteString
+chatBodyFull = encode
+
+-- ---------------------------------------------------------------------------
+-- Spec
+-- ---------------------------------------------------------------------------
+
+spec :: Spec
+spec = describe "POST /chat" $ do
+  mgr <- runIO (newManager defaultManagerSettings)
+
+  -- -----------------------------------------------------------------
+  -- No chat_template configured
+  -- -----------------------------------------------------------------
+  describe "501 when chat_template is not configured" $ do
+    conn <- runIO (initDb ":memory:")
+    with (makeApp noTemplateConfig conn mgr Nothing Nothing) $ do
+      it "returns 501 when chat_template is not set in config" $
+        request "POST" "/chat"
+          [("Content-Type", "application/json")]
+          (chatBody [ChatMessage RoleUser "hello"])
+          `shouldRespondWith` 501
+
+  -- -----------------------------------------------------------------
+  -- Input validation
+  -- -----------------------------------------------------------------
+  describe "input validation" $ do
+    conn <- runIO (initDb ":memory:")
+    with (makeApp baseConfig conn mgr Nothing Nothing) $ do
+
+      it "returns 400 for an empty messages list" $
+        request "POST" "/chat"
+          [("Content-Type", "application/json")]
+          (encode (object ["messages" .= ([] :: [ChatMessage])]))
+          `shouldRespondWith` 400
+
+      it "returns 422 when last message is not from user" $
+        request "POST" "/chat"
+          [("Content-Type", "application/json")]
+          (chatBody [ ChatMessage RoleUser "hello"
+                    , ChatMessage RoleAssistant "hi there"
+                    ])
+          `shouldRespondWith` 422
+
+      it "returns 503 when inference server is unreachable (valid request)" $
+        request "POST" "/chat"
+          [("Content-Type", "application/json")]
+          (chatBody [ChatMessage RoleUser "what is 2+2?"])
+          `shouldRespondWith` 503
+
+  -- -----------------------------------------------------------------
+  -- Happy path: mock inference server
+  -- -----------------------------------------------------------------
+  describe "happy path" $ do
+    (mockPort, mockSock) <- runIO Warp.openFreePort
+    runIO $ void $ forkIO $
+      Warp.runSettingsSocket Warp.defaultSettings mockSock $ \_ respond ->
+        respond (responseLBS status200 [(hContentType, "application/json")]
+                             "{\"text\":\"The answer is 4.\"}")
+    runIO $ threadDelay 20000
+    let mockUrl = "http://127.0.0.1:" <> show mockPort
+
+    auditConn <- runIO (initDb ":memory:")
+    with (makeApp baseConfig { cfgModelServer = mockUrl } auditConn mgr Nothing Nothing) $ do
+
+      it "returns 200 for a valid single-turn conversation" $
+        request "POST" "/chat"
+          [("Content-Type", "application/json")]
+          (chatBody [ChatMessage RoleUser "what is 2+2?"])
+          `shouldRespondWith` 200
+
+      it "response body contains assistant message" $ do
+        resp <- request "POST" "/chat"
+                  [("Content-Type", "application/json")]
+                  (chatBody [ChatMessage RoleUser "what is 2+2?"])
+        liftIO $ do
+          let body = simpleBody resp
+          LBSC.unpack body `shouldContain` "\"role\""
+          LBSC.unpack body `shouldContain` "assistant"
+          LBSC.unpack body `shouldContain` "The answer is 4."
+
+      it "response role is assistant" $ do
+        resp <- request "POST" "/chat"
+                  [("Content-Type", "application/json")]
+                  (chatBody [ChatMessage RoleUser "hi"])
+        liftIO $ LBSC.unpack (simpleBody resp) `shouldContain` "\"assistant\""
+
+      it "handles a multi-turn conversation" $
+        request "POST" "/chat"
+          [("Content-Type", "application/json")]
+          (chatBody [ ChatMessage RoleUser      "hi"
+                    , ChatMessage RoleAssistant "hello"
+                    , ChatMessage RoleUser      "what is 2+2?"
+                    ])
+          `shouldRespondWith` 200
+
+      it "stores message_count in the audit log" $ do
+        let msgs = [ ChatMessage RoleUser      "turn one"
+                   , ChatMessage RoleAssistant "reply one"
+                   , ChatMessage RoleUser      "turn two"
+                   , ChatMessage RoleAssistant "reply two"
+                   , ChatMessage RoleUser      "count check question"
+                   ]
+        _ <- request "POST" "/chat"
+               [("Content-Type", "application/json")]
+               (chatBody msgs)
+        rows <- liftIO $ queryAuditRecords auditConn 100
+        let matches = filter (\r -> recordPrompt r == "count check question") rows
+        liftIO $ do
+          length matches `shouldBe` 1
+          recordMessageCount (head matches) `shouldBe` Just 5
+
+      it "stores the last user message as audit prompt" $ do
+        let msgs = [ ChatMessage RoleUser      "first turn"
+                   , ChatMessage RoleAssistant "reply"
+                   , ChatMessage RoleUser      "the last question"
+                   ]
+        _ <- request "POST" "/chat"
+               [("Content-Type", "application/json")]
+               (chatBody msgs)
+        rows <- liftIO $ queryAuditRecords auditConn 100
+        let matches = filter (\r -> recordPrompt r == "the last question") rows
+        liftIO $ length matches `shouldBe` 1
+
+  -- -----------------------------------------------------------------
+  -- Safety gates fire on /chat
+  -- -----------------------------------------------------------------
+  describe "safety gates" $ do
+    (mockPort2, mockSock2) <- runIO Warp.openFreePort
+    runIO $ void $ forkIO $
+      Warp.runSettingsSocket Warp.defaultSettings mockSock2 $ \_ respond ->
+        respond (responseLBS status200 [(hContentType, "application/json")]
+                             "{\"text\":\"some response\"}")
+    runIO $ threadDelay 20000
+    let mockUrl2 = "http://127.0.0.1:" <> show mockPort2
+
+    let blockedConfig = baseConfig
+          { cfgModelServer = mockUrl2
+          , cfgFilterRules =
+              [ FilterRule { ruleId = "block-test"
+                           , rulePattern = "dangerous"
+                           , ruleAction = Block
+                           , ruleCaseSensitive = False
+                           , ruleExemption = Nothing
+                           }
+              ]
+          }
+    gateConn <- runIO (initDb ":memory:")
+    with (makeApp blockedConfig gateConn mgr Nothing Nothing) $ do
+
+      it "returns 403 when the last user message matches a block rule" $
+        request "POST" "/chat"
+          [("Content-Type", "application/json")]
+          (chatBody [ChatMessage RoleUser "something dangerous here"])
+          `shouldRespondWith` 403
+
+      it "returns 200 when message does not match any block rule" $
+        request "POST" "/chat"
+          [("Content-Type", "application/json")]
+          (chatBody [ChatMessage RoleUser "what is 2+2?"])
+          `shouldRespondWith` 200
+
+  -- -----------------------------------------------------------------
+  -- default_system_prompt
+  -- -----------------------------------------------------------------
+  describe "default_system_prompt" $ do
+    (mockPort3, mockSock3) <- runIO Warp.openFreePort
+    runIO $ void $ forkIO $
+      Warp.runSettingsSocket Warp.defaultSettings mockSock3 $ \_ respond ->
+        respond (responseLBS status200 [(hContentType, "application/json")]
+                             "{\"text\":\"ok\"}")
+    runIO $ threadDelay 20000
+    let mockUrl3 = "http://127.0.0.1:" <> show mockPort3
+
+    sysConn <- runIO (initDb ":memory:")
+    with (makeApp baseConfig { cfgModelServer         = mockUrl3
+                             , cfgDefaultSystemPrompt = Just "You are helpful."
+                             }
+          sysConn mgr Nothing Nothing) $ do
+
+      it "returns 200 when default_system_prompt is configured" $
+        request "POST" "/chat"
+          [("Content-Type", "application/json")]
+          (chatBody [ChatMessage RoleUser "hello"])
+          `shouldRespondWith` 200

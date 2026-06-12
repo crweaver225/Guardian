@@ -68,6 +68,7 @@ test-suite guardian-proxy-test
     AdminSpec
     AgentSpec
     AuditSpec
+    ChatSpec
     ChatTemplateSpec
     ClassifierSpec
     CodeGuardSpec

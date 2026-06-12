@@ -35,21 +35,22 @@ import           Proxy.Types                      (ScreeningResult (..), Verdict
 
 testConfig :: Config
 testConfig = Config
-  { cfgPort             = 8000
-  , cfgModelServer      = "http://127.0.0.1:19999"
-  , cfgDbPath           = ":memory:"
-  , cfgConfigPath       = "config.yaml"
-  , cfgFilterRules      = []
-  , cfgClassifier       = Nothing
-  , cfgToolExecutorUrl  = Nothing
-  , cfgMaxAgentIter     = 10
-  , cfgHealthIntervalMs = 60000
-  , cfgScreener         = Nothing
-  , cfgPreScreener      = Nothing
-  , cfgCodeGuard        = Nothing
-  , cfgChatTemplate     = Nothing
-  , cfgReasoningJudge   = Nothing
-  , cfgAgentJudge       = Nothing
+  { cfgPort                = 8000
+  , cfgModelServer         = "http://127.0.0.1:19999"
+  , cfgDbPath              = ":memory:"
+  , cfgConfigPath          = "config.yaml"
+  , cfgFilterRules         = []
+  , cfgClassifier          = Nothing
+  , cfgToolExecutorUrl     = Nothing
+  , cfgMaxAgentIter        = 10
+  , cfgHealthIntervalMs    = 60000
+  , cfgScreener            = Nothing
+  , cfgPreScreener         = Nothing
+  , cfgCodeGuard           = Nothing
+  , cfgChatTemplate        = Nothing
+  , cfgReasoningJudge      = Nothing
+  , cfgAgentJudge          = Nothing
+  , cfgDefaultSystemPrompt = Nothing
   }
 
 filteredConfig :: Config
