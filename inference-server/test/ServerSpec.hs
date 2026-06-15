@@ -1,6 +1,6 @@
 module ServerSpec (spec) where
 
-import           Control.Concurrent         (newMVar)
+import           Control.Concurrent         (MVar, newMVar)
 import qualified Data.ByteString.Lazy.Char8 as LBSC
 import           Foreign.Ptr                (nullPtr)
 import           Network.HTTP.Types         (methodPost)
@@ -22,6 +22,7 @@ testConfig :: Config
 testConfig = Config
   { cfgPort           = 8001
   , cfgModelPath      = ""
+  , cfgModelsDir      = "models"
   , cfgNCtx           = 2048
   , cfgGpuLayers      = 0
   , cfgGuardPath      = Nothing
@@ -34,9 +35,10 @@ testConfig = Config
 
 spec :: Spec
 spec = describe "HTTP API" $ do
-  model <- runIO nullModel
+  model    <- runIO nullModel
+  modelMVar <- runIO (newMVar model)
 
-  with (makeApp testConfig model Nothing Nothing) $ do
+  with (makeApp testConfig modelMVar Nothing Nothing) $ do
 
     describe "GET /health" $ do
       it "returns 200" $

@@ -20,13 +20,15 @@ authMiddleware :: Bool -> Connection -> Application -> Application
 authMiddleware requireAuth conn app req respond = do
   mUid <- authenticateRequest conn req
   case mUid of
-    Nothing ->
-      -- Key provided but not found in DB — always 401
+    Nothing | requireAuth ->
+      -- Key provided but not found in DB, and auth is enforced — 401
       reject401 "invalid API key"
     Just uid | uid == "anonymous" && requireAuth ->
-      -- No key provided and auth is required — 401
+      -- No key provided and auth is enforced — 401
       reject401 "authentication required"
     _ -> do
+      -- Auth not enforced, or key resolved successfully — pass through.
+      -- Unrecognised keys fall back to "anonymous" when require_auth is false.
       let uid    = fromMaybe "anonymous" mUid
           hdrVal = TE.encodeUtf8 uid
           req'   = req { requestHeaders = (CI.mk "x-guardian-uid", hdrVal) : requestHeaders req }

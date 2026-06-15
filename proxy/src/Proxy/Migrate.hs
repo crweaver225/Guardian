@@ -84,6 +84,34 @@ allMigrations =
       \)"
   , Migration 13 "ALTER TABLE audit_log  ADD COLUMN user_id TEXT"
   , Migration 14 "ALTER TABLE agent_runs ADD COLUMN user_id TEXT"
+
+  -- Phase 14: runtime config store + change history
+  , Migration 15
+      "CREATE TABLE IF NOT EXISTS config_store \
+      \( key        TEXT PRIMARY KEY \
+      \, value      TEXT NOT NULL    \
+      \, updated_at TEXT NOT NULL    \
+      \, updated_by TEXT NOT NULL    \
+      \)"
+  , Migration 16
+      "CREATE TABLE IF NOT EXISTS config_history \
+      \( id          TEXT PRIMARY KEY \
+      \, key         TEXT NOT NULL    \
+      \, old_value   TEXT             \
+      \, new_value   TEXT NOT NULL    \
+      \, changed_at  TEXT NOT NULL    \
+      \, changed_by  TEXT NOT NULL    \
+      \)"
+
+  -- Phase 14: filter rule version history
+  , Migration 17
+      "CREATE TABLE IF NOT EXISTS filter_rule_versions \
+      \( id         TEXT PRIMARY KEY \
+      \, version    INTEGER NOT NULL  \
+      \, rules      TEXT NOT NULL     \
+      \, changed_by TEXT NOT NULL     \
+      \, changed_at TEXT NOT NULL     \
+      \)"
   ]
 
 -- ---------------------------------------------------------------------------

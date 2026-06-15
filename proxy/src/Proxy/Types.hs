@@ -176,7 +176,7 @@ data AuditRecord = AuditRecord
   } deriving (Show, Eq, Generic)
 
 instance ToJSON AuditRecord where
-  toJSON = genericToJSON snakeOptions { fieldLabelModifier = drop 6 . camelTo2 '_' }
+  toJSON = genericToJSON snakeOptions { fieldLabelModifier = camelTo2 '_' . drop 6 }
 
 -- ---------------------------------------------------------------------------
 -- Chat types (Phase 12)
@@ -297,9 +297,9 @@ data AgentAuditRecord = AgentAuditRecord
   } deriving (Show, Eq, Generic)
 
 aarOptions :: Options
-aarOptions = defaultOptions { fieldLabelModifier = drop 4 . camelTo2 '_' }
--- aarId → "aar_id" → drop 4 → "id"
--- aarFinalText → "aar_final_text" → drop 4 → "final_text"
+aarOptions = defaultOptions { fieldLabelModifier = camelTo2 '_' . drop 3 }
+-- aarId → drop 3 → "Id" → camelTo2 '_' → "id"
+-- aarFinalText → drop 3 → "FinalText" → camelTo2 '_' → "final_text"
 
 instance ToJSON AgentAuditRecord where
   toJSON = genericToJSON aarOptions

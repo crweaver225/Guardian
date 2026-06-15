@@ -10,6 +10,7 @@ import           Text.Read          (readMaybe)
 data Config = Config
   { cfgPort           :: Int
   , cfgModelPath      :: FilePath
+  , cfgModelsDir      :: FilePath    -- MODELS_DIR,         default "models"
   , cfgNCtx           :: Int
   , cfgGpuLayers      :: Int        -- N_GPU_LAYERS,       default 0 (CPU)
   , cfgGuardPath      :: Maybe FilePath
@@ -24,6 +25,7 @@ loadConfig :: IO Config
 loadConfig = do
   port           <- fromMaybe 8001 . (>>= readMaybe) <$> lookupEnv "INFERENCE_PORT"
   path           <- fromMaybe ""   <$> lookupEnv "MODEL_PATH"
+  modelsDir      <- fromMaybe "models"              <$> lookupEnv "MODELS_DIR"
   nCtx           <- fromMaybe 2048 . (>>= readMaybe) <$> lookupEnv "N_CTX"
   gpuLayers      <- fromMaybe 0    . (>>= readMaybe) <$> lookupEnv "N_GPU_LAYERS"
   guardPathRaw   <- lookupEnv "GUARD_MODEL_PATH"
@@ -37,6 +39,7 @@ loadConfig = do
   pure Config
     { cfgPort           = port
     , cfgModelPath      = path
+    , cfgModelsDir      = modelsDir
     , cfgNCtx           = nCtx
     , cfgGpuLayers      = gpuLayers
     , cfgGuardPath      = guardPath

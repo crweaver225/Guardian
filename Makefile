@@ -236,24 +236,16 @@ test-benchmarks:
 
 # ── Misc ─────────────────────────────────────────────────────────────────────
 
-## Build the Guardian UI (threepenny-gui)
+## Build the React admin UI (outputs to guardian-ui/dist/, served by the proxy at http://localhost:8000)
 build-ui:
-	cd guardian-ui && stack build
+	cd guardian-ui && npm run build
 
-## Launch the Guardian UI at http://localhost:8080
+## Start the Vite dev server with hot-reload (API calls forwarded to the proxy at localhost:8000)
 run-ui:
-	cd guardian-ui && stack exec guardian-ui -- \
-	  --proxy-url    $(or $(PROXY_URL),http://localhost:8000) \
-	  --bench-db     $(or $(BENCH_DB),../benchmark/benchmark_results.db) \
-	  --baseline-db  $(or $(BASELINE_DB),../benchmark/baseline_results.db) \
-	  --port         $(or $(UI_PORT),8080)
+	cd guardian-ui && VITE_API_URL=http://localhost:$(or $(PROXY_PORT),8000) npm run dev
 
-## Build and launch the Guardian UI (convenience alias)
-ui: build-ui run-ui
-
-## Run guardian-ui unit tests (no proxy or model needed)
-test-ui:
-	cd guardian-ui && stack test
+## Build the UI then start the proxy (UI + API both at http://localhost:8000)
+ui: build-ui run-proxy
 
 # ── Misc ─────────────────────────────────────────────────────────────────────
 

@@ -1136,15 +1136,51 @@ All analytics are computed with SQL aggregation over `audit_log` — no separate
 
 ---
 
-### Phase 14 — Configuration Management
+### Phase 14 — React Admin UI + Configuration Management ✅ COMPLETE
 
-**Goal:** Move Guardian's runtime configuration from a static YAML file that requires a proxy restart to a managed system where models, gate states, and filter rules can be changed and applied without downtime. Expose a clean admin API for all configuration surfaces and extend the Guardian UI with a dedicated configuration tab.
+**Goal:** Replace the threepenny-gui admin UI with a React/TypeScript SPA, then move Guardian's runtime configuration from a static YAML file to a managed system where models, gate states, and filter rules can be changed without a proxy restart. The React app provides the interface for all of this.
 
-**Motivation:** Today changing a gate mode, swapping the generation model, or updating filter rules all require editing `config.yaml` and restarting the proxy. For a running service this is disruptive. More importantly, there is no audit trail for configuration changes — an operator cannot tell when a filter rule was added or who changed the screener mode.
+**Motivation:** The threepenny-gui UI served its purpose for early development but its programming model — DOM mutations over a persistent WebSocket — makes it a poor fit for the dashboards, charts, and interactive configuration panels this project now needs. React gives access to a mature component and charting ecosystem while keeping the Haskell proxy as the authoritative backend. Separately, today changing a gate mode or filter rule requires editing `config.yaml` and restarting the proxy, with no audit trail for who changed what or when.
 
 ---
 
-**Part 1 — Model registry**
+**Part 1 — Replace Guardian UI (threepenny → React/TypeScript)**
+
+Delete the existing `guardian-ui/` Haskell project and replace it with a React/TypeScript SPA in the same directory.
+
+**Tech stack:**
+- React 18 + TypeScript
+- Vite (build tooling — fast dev server, static `dist/` output)
+- shadcn/ui (component library — accessible, unstyled-first, no design lock-in)
+- Recharts (charts — composable, React-native, no Canvas/D3 overhead for simple dashboards)
+- TanStack Query (data fetching + cache invalidation against the proxy REST API)
+
+**Proxy serves the built UI:**
+- `GET /` and `GET /ui/*` — proxy serves `guardian-ui/dist/` as static files (new Servant `Raw` route)
+- API URL is configurable via a `VITE_API_URL` env var, defaulting to the same origin; this keeps both local and cloud deployments working without code changes
+
+**Makefile targets:**
+- `make build-ui` → `cd guardian-ui && npm run build` (outputs `guardian-ui/dist/`)
+- `make run-ui` → `cd guardian-ui && npm run dev` (Vite dev server on `:5173`, proxies API calls to `:8000`)
+
+**Screens to replicate from threepenny (parity milestone):**
+
+| Screen | Source module replaced | Notes |
+|---|---|---|
+| Filter admin | `UI.FilterAdmin` | Table of rules, add/delete, save button |
+| Audit log | `UI.AuditLog` | Paginated table, verdict badge colouring, expandable row |
+| Benchmark dashboard | `UI.Dashboard` | MC1/MC2 accuracy cards, outcome breakdown bar chart |
+
+**New screens added in this phase (beyond parity):**
+
+| Screen | Description |
+|---|---|
+| Analytics | Summary cards (total requests, block rate); gate breakdown bar chart; per-user stats table — all from Phase 13 `/analytics/*` endpoints |
+| Login | API key entry form; stores key in `localStorage`; sent as `X-API-Key` on all requests |
+
+---
+
+**Part 2 — Model registry**
 
 The inference server scans `models/` for GGUF files at startup and exposes a model registry:
 
@@ -1166,7 +1202,7 @@ New proxy admin endpoint:
 
 ---
 
-**Part 2 — Gate configuration API**
+**Part 3 — Gate configuration API**
 
 Replace the static `config.yaml` gate sections with a database-backed configuration store. `config.yaml` remains as the initial seed but config reads at request time come from the DB.
 
@@ -1195,7 +1231,7 @@ Configurable at runtime (no restart required):
 - Max tokens / temperature defaults
 
 Requires restart (too risky to hot-swap):
-- Active model path (via Part 1's model registry instead)
+- Active model path (via Part 2's model registry instead)
 - Database path
 - Port bindings
 
@@ -1203,7 +1239,7 @@ Config reads are through a `ConfigCache` — a `TVar Config` updated on each `PA
 
 ---
 
-**Part 3 — Enhanced filter rule management**
+**Part 4 — Enhanced filter rule management**
 
 Upgrades to the existing Phase 6 filter admin (`GET/POST /admin/rules`):
 
@@ -1214,13 +1250,14 @@ Upgrades to the existing Phase 6 filter admin (`GET/POST /admin/rules`):
 
 ---
 
-**Part 4 — Configuration tab in Guardian UI**
+**Part 5 — Configuration tab in React UI**
 
-New `UI.Config` module in `guardian-ui/`:
-- **Model panel** — list of detected GGUF files; active model highlighted; "Activate" button per row; progress indicator during hot-swap
-- **Gate toggles** — enable/disable switch + mode selector (hard_block / warn_only) for each gate; changes POST to `/admin/config` immediately with visual confirmation
-- **Filter rules** — enhanced editor with per-rule test button; version history drawer; import/export buttons
-- **Config history** — table of recent `PATCH /admin/config` calls (timestamp, changed keys, user)
+New pages/components in the React app:
+
+- **Model panel** — list of detected GGUF files; active model highlighted; "Activate" button per row; loading spinner during hot-swap
+- **Gate toggles** — enable/disable switch + mode selector (hard_block / warn_only) for each gate; changes `PATCH /admin/config` immediately with toast confirmation
+- **Filter rules editor** — enhanced rule table with per-rule test button (inline verdict badge); version history drawer; import/export buttons
+- **Config history** — table of recent `PATCH /admin/config` calls (timestamp, changed keys, user_id)
 
 ---
 
@@ -1234,6 +1271,11 @@ New `UI.Config` module in `guardian-ui/`:
 | `RuleVersioningSpec.hs` | Integration | Each `POST /admin/rules` increments version; history returns correct sequence |
 
 **Deliverables:**
+- [ ] Delete `guardian-ui/` threepenny project; scaffold React/TypeScript/Vite app in its place
+- [ ] Parity screens: Filter admin, Audit log, Benchmark dashboard
+- [ ] New screens: Analytics dashboard, Login (API key)
+- [ ] Proxy serves `guardian-ui/dist/` as static files (`GET /`, `GET /ui/*`)
+- [ ] `make build-ui` / `make run-ui` wired to npm scripts
 - [ ] `InferenceServer.ModelRegistry` — GGUF scanner + hot-swap logic
 - [ ] `GET /models`, `POST /models/activate` inference server endpoints
 - [ ] `config_store` table + `Proxy.ConfigStore` module (read/write/watch)
@@ -1242,16 +1284,19 @@ New `UI.Config` module in `guardian-ui/`:
 - [ ] `POST /admin/model` proxy forwarding endpoint
 - [ ] Filter rule versioning (`filter_rule_versions` table, `GET /admin/rules/history`)
 - [ ] `POST /admin/rules/test` endpoint
-- [ ] Guardian UI `Config` tab (model panel, gate toggles, rule editor, history)
+- [ ] React config tab (model panel, gate toggles, rule editor, history)
 - [ ] `ConfigStoreSpec`, `ModelRegistrySpec`, `RuleVersioningSpec` test suites
 
 **Acceptance criteria:**
-1. Changing `screener.mode` via `PATCH /admin/config` takes effect on the next request without restarting the proxy
-2. `POST /models/activate` swaps the active model; in-flight requests complete cleanly against the old model
-3. `POST /admin/rules/test` returns the correct verdict for a known-blocked prompt
-4. `GET /admin/rules/history` shows the before/after for each rule change
-5. All configuration changes appear in the history with the acting user_id (Phase 13)
-6. All existing tests still pass
+1. React UI loads at `http://localhost:8000/` after `make build-ui`; `make run-ui` starts the Vite dev server with API proxying
+2. All three parity screens (filter admin, audit log, dashboard) are functional and visually cleaner than the threepenny equivalents
+3. Analytics screen shows correct totals and gate breakdown from Phase 13 endpoints
+4. Changing `screener.mode` via the gate toggles panel takes effect on the next request without restarting the proxy
+5. `POST /models/activate` swaps the active model; in-flight requests complete cleanly against the old model
+6. `POST /admin/rules/test` returns the correct verdict for a known-blocked prompt
+7. `GET /admin/rules/history` shows the before/after for each rule change
+8. All configuration changes appear in the history with the acting user_id (Phase 13)
+9. All existing Haskell tests still pass
 
 ---
 

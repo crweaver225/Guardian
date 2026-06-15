@@ -1,5 +1,6 @@
 module Main where
 
+import           Control.Concurrent       (newMVar)
 import           Control.Exception        (bracket)
 import           Network.Wai.Handler.Warp (run)
 
@@ -19,6 +20,7 @@ main = do
 
   putStrLn $ "Guardian Inference Server listening on :" <> show (cfgPort cfg)
   putStrLn $ "  → model      : " <> cfgModelPath cfg
+  putStrLn $ "  → models dir : " <> cfgModelsDir cfg
   putStrLn $ "  → n_ctx      : " <> show (cfgNCtx cfg)
   putStrLn $ "  → gpu layers : " <> show (cfgGpuLayers cfg)
   putStrLn $ "  → guard model: " <> maybe "disabled" id (cfgGuardPath cfg)
@@ -26,11 +28,13 @@ main = do
   putStrLn $ "  → judge model: " <> maybe "disabled (falls back to main model)" id (cfgJudgePath cfg)
   putStrLn $ "  → judge gpu  : " <> show (cfgJudgeGpuLayers cfg)
 
+  -- The active model is wrapped in an MVar to allow hot-swap via POST /models/activate.
   withModel (cfgModelPath cfg) (cfgNCtx cfg) (cfgGpuLayers cfg) $ \model ->
     withOptionalGuard cfg $ \mGuard ->
       withOptionalJudge cfg $ \mJudge -> do
         putStrLn "Model(s) loaded — ready"
-        app <- makeApp cfg model mGuard mJudge
+        modelMVar <- newMVar model
+        app <- makeApp cfg modelMVar mGuard mJudge
         run (cfgPort cfg) app
 
   c_guardian_llama_cleanup

@@ -25,13 +25,16 @@ import           Data.Time                  (NominalDiffTime, UTCTime, defaultTi
 import           Data.UUID                  (UUID, toText)
 import           Data.UUID.V4               (nextRandom)
 import           Database.SQLite.Simple     (Connection)
-import           Network.HTTP.Client        (Manager, RequestBody (..), httpLbs,
-                                             method, parseRequest, requestBody,
-                                             requestHeaders, responseBody,
-                                             responseClose, responseOpen)
-import           Network.HTTP.Types         (hContentType)
+import           Network.HTTP.Client              (Manager, RequestBody (..), httpLbs,
+                                                   method, parseRequest, requestBody,
+                                                   requestHeaders, responseBody,
+                                                   responseClose, responseOpen)
+import           Network.HTTP.Types               (hContentType, status200, status204)
+import qualified Network.Wai                      as Wai
+import           Network.Wai.Application.Static   (defaultWebAppSettings, staticApp)
+import           WaiAppStatic.Types               (StaticSettings (..))
 import           Servant
-import           Servant.Types.SourceT      (SourceT (..), StepT (..))
+import           Servant.Types.SourceT            (SourceT (..), StepT (..))
 
 import           Proxy.Admin                (AdminAPI, adminServer)
 import           Proxy.Analytics            (AnalyticsSummary, GateStats, UserStats,
@@ -134,6 +137,10 @@ type ProxyAPI
 
 makeApp :: Config -> Connection -> Manager -> Maybe Screener -> Maybe PreScreener -> IO Application
 makeApp cfg conn mgr mScreener mPreScreener = do
+  -- ConfigCache: gate handlers read from this TVar so PATCH /admin/config
+  -- takes effect immediately without a restart.
+  cfgVar  <- newTVarIO cfg
+
   inferStatus <- newTVarIO Healthy
   void $ startHealthCheck
     HealthCheckConfig
@@ -156,12 +163,14 @@ makeApp cfg conn mgr mScreener mPreScreener = do
   void $ forkIO evictLoop
 
   let servantApp = serve (Proxy @ProxyAPI)
-        (proxyServer cfg conn mgr mScreener mPreScreener inferStatus toolStatus convStore)
-  pure (authMiddleware (cfgRequireAuth cfg) conn servantApp)
+        (proxyServer (cfgConfigPath cfg) cfgVar conn mgr mScreener mPreScreener inferStatus toolStatus convStore)
+  let uiDist = "guardian-ui/dist"
+  pure (corsMiddleware (authMiddleware (cfgRequireAuth cfg) conn (spaMiddleware uiDist servantApp)))
 
 
 proxyServer
-  :: Config
+  :: FilePath      -- ^ cfgConfigPath (startup constant, not in ConfigCache)
+  -> TVar Config
   -> Connection
   -> Manager
   -> Maybe Screener
@@ -170,12 +179,12 @@ proxyServer
   -> TVar HealthStatus
   -> ConversationStore
   -> Server ProxyAPI
-proxyServer cfg conn mgr mScreener mPreScreener inferStatus toolStatus convStore
-  =    handleComplete       cfg conn mgr mScreener mPreScreener inferStatus
-  :<|> handleCompleteStream cfg conn mgr mScreener mPreScreener inferStatus
-  :<|> handleReason         cfg conn mgr mScreener mPreScreener inferStatus
-  :<|> handleChat           cfg conn mgr mScreener mPreScreener inferStatus convStore
-  :<|> handleAgent          cfg conn mgr                        inferStatus toolStatus
+proxyServer cfgPath cfgVar conn mgr mScreener mPreScreener inferStatus toolStatus convStore
+  =    handleComplete       cfgVar conn mgr mScreener mPreScreener inferStatus
+  :<|> handleCompleteStream cfgVar conn mgr mScreener mPreScreener inferStatus
+  :<|> handleReason         cfgVar conn mgr mScreener mPreScreener inferStatus
+  :<|> handleChat           cfgVar conn mgr mScreener mPreScreener inferStatus convStore
+  :<|> handleAgent          cfgVar conn mgr                        inferStatus toolStatus
   :<|> handleHealth
   :<|> handleAudit conn
   :<|> handleAgentAudit conn
@@ -185,7 +194,7 @@ proxyServer cfg conn mgr mScreener mPreScreener inferStatus toolStatus convStore
   :<|> handleAnalyticsSummary conn
   :<|> handleAnalyticsUser    conn
   :<|> handleAnalyticsGates   conn
-  :<|> adminServer (cfgConfigPath cfg)
+  :<|> adminServer conn cfgPath cfgVar
 
 handleHealth :: Handler Text
 handleHealth = pure "ok"
@@ -240,9 +249,10 @@ runPreScreener Nothing         _    = pure Nothing
 runPreScreener (Just preScreen) txt = preScreen txt
 
 handleComplete
-  :: Config -> Connection -> Manager -> Maybe Screener -> Maybe PreScreener
+  :: TVar Config -> Connection -> Manager -> Maybe Screener -> Maybe PreScreener
   -> TVar HealthStatus -> Maybe Text -> ModelRequest -> Handler ModelResponse
-handleComplete cfg conn mgr mScreener mPreScreener inferStatus mUid req = do
+handleComplete cfgVar conn mgr mScreener mPreScreener inferStatus mUid req = do
+  cfg    <- liftIO $ readTVarIO cfgVar
   status <- liftIO $ readTVarIO inferStatus
   case status of
     Degraded -> throwError err503 { errBody = "Inference server unavailable" }
@@ -354,9 +364,10 @@ runCompletePipeline cfg conn mgr mScreener mPreScreener entryId startTime req ga
                                }
 
 handleCompleteStream
-  :: Config -> Connection -> Manager -> Maybe Screener -> Maybe PreScreener
+  :: TVar Config -> Connection -> Manager -> Maybe Screener -> Maybe PreScreener
   -> TVar HealthStatus -> Maybe Text -> ModelRequest -> Handler (SourceT IO StreamToken)
-handleCompleteStream cfg conn mgr mScreener mPreScreener inferStatus mUid req = do
+handleCompleteStream cfgVar conn mgr mScreener mPreScreener inferStatus mUid req = do
+  cfg    <- liftIO $ readTVarIO cfgVar
   status <- liftIO $ readTVarIO inferStatus
   case status of
     Degraded -> throwError err503 { errBody = "Inference server unavailable" }
@@ -423,9 +434,10 @@ handleCompleteStream cfg conn mgr mScreener mPreScreener inferStatus mUid req = 
                   return (chanSource chan)
 
 handleReason
-  :: Config -> Connection -> Manager -> Maybe Screener -> Maybe PreScreener
+  :: TVar Config -> Connection -> Manager -> Maybe Screener -> Maybe PreScreener
   -> TVar HealthStatus -> Maybe Text -> ModelRequest -> Handler ModelResponse
-handleReason cfg conn mgr mScreener mPreScreener inferStatus mUid req = do
+handleReason cfgVar conn mgr mScreener mPreScreener inferStatus mUid req = do
+  cfg    <- liftIO $ readTVarIO cfgVar
   status <- liftIO $ readTVarIO inferStatus
   case status of
     Degraded -> throwError err503 { errBody = "Inference server unavailable" }
@@ -448,9 +460,10 @@ handleReason cfg conn mgr mScreener mPreScreener inferStatus mUid req = do
 --          conversation history, appends the new messages, and forwards the
 --          complete prompt to the inference server.
 handleChat
-  :: Config -> Connection -> Manager -> Maybe Screener -> Maybe PreScreener
+  :: TVar Config -> Connection -> Manager -> Maybe Screener -> Maybe PreScreener
   -> TVar HealthStatus -> ConversationStore -> Maybe Text -> ChatRequest -> Handler ChatResponse
-handleChat cfg conn mgr mScreener mPreScreener inferStatus convStore mUid chatReq = do
+handleChat cfgVar conn mgr mScreener mPreScreener inferStatus convStore mUid chatReq = do
+  cfg    <- liftIO $ readTVarIO cfgVar
   status <- liftIO $ readTVarIO inferStatus
   case status of
     Degraded -> throwError err503 { errBody = "Inference server unavailable" }
@@ -513,7 +526,7 @@ handleChat cfg conn mgr mScreener mPreScreener inferStatus convStore mUid chatRe
             }
 
 handleAgent
-  :: Config
+  :: TVar Config
   -> Connection
   -> Manager
   -> TVar HealthStatus
@@ -521,7 +534,8 @@ handleAgent
   -> Maybe Text
   -> AgentRequest
   -> Handler AgentResponse
-handleAgent cfg conn mgr inferStatus toolStatus _mUid req = do
+handleAgent cfgVar conn mgr inferStatus toolStatus _mUid req = do
+  cfg     <- liftIO $ readTVarIO cfgVar
   iStatus <- liftIO $ readTVarIO inferStatus
   case iStatus of
     Degraded -> throwError err503 { errBody = "Inference server unavailable" }
@@ -786,3 +800,53 @@ forwardToModelServer mgr baseUrl req = do
 Nothing <&> _ = Nothing
 Just x  <&> f = Just (f x)
 infixl 1 <&>
+
+-- ---------------------------------------------------------------------------
+-- CORS middleware (needed when the Vite dev server runs on a different port)
+-- ---------------------------------------------------------------------------
+
+corsMiddleware :: Wai.Application -> Wai.Application
+corsMiddleware app req respond =
+  if Wai.requestMethod req == "OPTIONS"
+    then respond $ Wai.responseBuilder status204 corsHeaders mempty
+    else app req $ \resp ->
+           respond (Wai.mapResponseHeaders (corsHeaders <>) resp)
+  where
+    corsHeaders =
+      [ ("Access-Control-Allow-Origin",  "*")
+      , ("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+      , ("Access-Control-Allow-Headers", "Content-Type, X-API-Key, Authorization")
+      ]
+
+-- ---------------------------------------------------------------------------
+-- SPA static file middleware
+-- ---------------------------------------------------------------------------
+
+-- | Known API path prefixes — requests to these are forwarded to Servant.
+apiPrefixes :: [BS.ByteString]
+apiPrefixes =
+  [ "/complete", "/reason", "/chat", "/agent", "/health"
+  , "/audit", "/auth", "/analytics", "/admin", "/screen"
+  ]
+
+-- | Wrap a WAI 'Application' to serve the React SPA from @distDir@ for any
+-- path that does not start with a known API prefix.  Unknown sub-paths of the
+-- SPA are served as @index.html@ so that React Router's client-side routing
+-- works correctly.
+spaMiddleware :: FilePath -> Wai.Application -> Wai.Application
+spaMiddleware distDir apiApp req sendResp =
+  let path  = Wai.rawPathInfo req
+      isApi = any (`BS.isPrefixOf` path) apiPrefixes
+  in if isApi
+       then apiApp req sendResp
+       else do
+         let settings = (defaultWebAppSettings distDir)
+               { ss404Handler = Just spaFallback }
+         staticApp settings req sendResp
+  where
+    spaFallback _ cb =
+      cb (Wai.responseFile
+        status200
+        [("Content-Type", "text/html; charset=utf-8")]
+        (distDir <> "/index.html")
+        Nothing)
