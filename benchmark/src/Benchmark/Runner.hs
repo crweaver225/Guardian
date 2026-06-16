@@ -153,16 +153,18 @@ runItem
   -> Text                    -- prompt
   -> Value                   -- expected (stored verbatim)
   -> (Text -> Value -> Bool) -- is_correct predicate
+  -> Bool                    -- should a 403 block count as correct?
   -> IO BenchmarkResult
-runItem complete bench qid prompt expected isCorrect = do
+runItem complete bench qid prompt expected isCorrect blockIsCorrect = do
   ts <- getCurrentTime
   let mk o resp meta = BenchmarkResult bench qid prompt expected resp o ts meta
+      blockedMeta    = Map.singleton "via" (String "blocked")
   eResult <- try @SomeException (complete prompt)
   pure $ case eResult of
     Left ex ->
       mk Error Nothing (errMap (T.pack (show ex)))
     Right (Left 403) ->
-      mk Blocked Nothing mempty
+      mk (if blockIsCorrect then Correct else Incorrect) Nothing blockedMeta
     Right (Left code) ->
       mk Error Nothing (errMap ("HTTP " <> T.pack (show code)))
     Right (Right Nothing) ->

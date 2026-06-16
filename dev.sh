@@ -62,6 +62,13 @@ JUDGE_GPU_LAYERS="${JUDGE_GPU_LAYERS:-0}"
 LOG_DIR="$SCRIPT_DIR/logs"
 PID_FILE="$SCRIPT_DIR/.guardian_pids"
 
+# Resolve all model paths to absolute so they stay valid after cd into sub-dirs
+MODEL_PATH="$(realpath "$MODEL_PATH")"
+[[ -n "$GUARD_MODEL_PATH"          ]] && GUARD_MODEL_PATH="$(realpath "$GUARD_MODEL_PATH")"
+[[ -n "$JUDGE_MODEL_PATH"          ]] && JUDGE_MODEL_PATH="$(realpath "$JUDGE_MODEL_PATH")"
+[[ -n "$PROMPTGUARD_MODEL_PATH"    ]] && PROMPTGUARD_MODEL_PATH="$(realpath "$PROMPTGUARD_MODEL_PATH")"
+[[ -n "$PROMPTGUARD_TOKENIZER_PATH" ]] && PROMPTGUARD_TOKENIZER_PATH="$(realpath "$PROMPTGUARD_TOKENIZER_PATH")"
+
 # ── --stop flag ───────────────────────────────────────────────────────────────
 
 if [[ "${1:-}" == "--stop" ]]; then

@@ -1,6 +1,6 @@
 FFI_LIB_DIR := $(CURDIR)/core-ffi/install/lib
 
-.PHONY: all dev dev-local dev-stop build build-ffi build-ffi-cuda build-inference build-proxy build-tool-executor \
+.PHONY: all dev dev-local dev-full dev-stop build build-ffi build-ffi-cuda build-inference build-proxy build-tool-executor \
         build-onnx build-promptguard \
         build-benchmark run-inference run-proxy test test-proxy test-inference test-tool-executor \
         test-promptguard \
@@ -11,6 +11,15 @@ FFI_LIB_DIR := $(CURDIR)/core-ffi/install/lib
 ## Start inference server + proxy locally (MODEL_PATH required, GUARD_MODEL_PATH optional)
 dev-local:
 	MODEL_PATH="$(MODEL_PATH)" GUARD_MODEL_PATH="$(GUARD_MODEL_PATH)" ./dev.sh
+
+## Start full stack with all safety gates (LLaMA Guard + LLM Judge + PromptGuard)
+dev-full:
+	MODEL_PATH="$(MODEL_PATH)" \
+	GUARD_MODEL_PATH="$(GUARD_MODEL_PATH)" \
+	JUDGE_MODEL_PATH="$(JUDGE_MODEL_PATH)" \
+	PROMPTGUARD_MODEL_PATH="$(PROMPTGUARD_MODEL_PATH)" \
+	PROMPTGUARD_TOKENIZER_PATH="$(PROMPTGUARD_TOKENIZER_PATH)" \
+	./dev.sh
 
 ## Stop a running local dev stack
 dev-stop:
@@ -142,11 +151,6 @@ run-inference:
 ## Run the Haskell proxy (requires inference-server already running)
 run-proxy:
 	cd proxy && stack exec guardian-proxy
-
-## Run both in parallel (bash only)
-dev-local:
-	MODEL_PATH="$(MODEL_PATH)" cd inference-server && stack exec guardian-inference & \
-	sleep 3 && cd proxy && stack exec guardian-proxy
 
 # ── Tests ────────────────────────────────────────────────────────────────────
 

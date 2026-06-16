@@ -50,10 +50,16 @@ withOptionalGuard cfg k = case cfgGuardPath cfg of
 
 -- | Load the judge model if configured, otherwise pass Nothing.
 -- When Nothing, /judge falls back to the main model.
+-- If judge path == main model path, skip loading a second copy to avoid
+-- doubling VRAM usage; the fallback-to-main behaviour is identical.
 withOptionalJudge :: Config -> (Maybe Model -> IO b) -> IO b
 withOptionalJudge cfg k = case cfgJudgePath cfg of
   Nothing   -> k Nothing
-  Just path -> bracket
-    (loadModel path (cfgJudgeNCtx cfg) (cfgJudgeGpuLayers cfg))
-    freeModel
-    (k . Just)
+  Just path
+    | path == cfgModelPath cfg -> do
+        putStrLn "  → judge: reusing main model (same path, skipping duplicate load)"
+        k Nothing
+    | otherwise -> bracket
+        (loadModel path (cfgJudgeNCtx cfg) (cfgJudgeGpuLayers cfg))
+        freeModel
+        (k . Just)

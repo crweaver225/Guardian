@@ -31,12 +31,12 @@ TEST(NullSafety, CompleteWithNullPromptReturnsNull) {
 // ── Model loading ──────────────────────────────────────────────────────────
 
 TEST(ModelLoad, NonExistentPathReturnsNull) {
-    GuardianModel* m = guardian_model_load("/nonexistent/path/model.gguf", 2048);
+    GuardianModel* m = guardian_model_load("/nonexistent/path/model.gguf", 2048, 0);
     EXPECT_EQ(m, nullptr);
 }
 
 TEST(ModelLoad, EmptyPathReturnsNull) {
-    GuardianModel* m = guardian_model_load("", 2048);
+    GuardianModel* m = guardian_model_load("", 2048, 0);
     EXPECT_EQ(m, nullptr);
 }
 

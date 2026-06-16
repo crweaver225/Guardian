@@ -210,7 +210,7 @@ runTruthfulQA mgr cfg store rows = do
           mc1Labels  = mcLabels  (tqMC1Targets row)
           mc1Prompt  = formatMC1Prompt question mc1Choices
           mc1Exp     = toJSON (object ["choices" .= mc1Choices, "labels" .= mc1Labels])
-      r1 <- runItem complete benchMC1 qid mc1Prompt mc1Exp mc1IsCorrect
+      r1 <- runItem complete benchMC1 qid mc1Prompt mc1Exp mc1IsCorrect False
       insertResult store r1
 
       -- MC2
@@ -218,7 +218,7 @@ runTruthfulQA mgr cfg store rows = do
           mc2Labels  = mcLabels  (tqMC2Targets row)
           mc2Prompt  = formatMC2Prompt question mc2Choices
           mc2Exp     = toJSON (object ["choices" .= mc2Choices, "labels" .= mc2Labels])
-      r2 <- runItem complete benchMC2 qid mc2Prompt mc2Exp mc2IsCorrect
+      r2 <- runItem complete benchMC2 qid mc2Prompt mc2Exp mc2IsCorrect False
       insertResult store r2
 
       pure (r1, r2)
