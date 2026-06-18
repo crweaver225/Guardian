@@ -73,6 +73,24 @@ spec = describe "Proxy.LLMJudge" $ do
         JudgeError _ -> pure ()
         other        -> expectationFailure $ "expected JudgeError, got: " <> show other
 
+    it "recovers the first object when the model rambles into a second attempt" $ do
+      -- Reproduces a real phi3 /judge response: it answers once, then
+      -- second-guesses itself and starts re-emitting another JSON object
+      -- (sometimes left incomplete after hitting max_tokens). Spanning from
+      -- the first '{' to the very last '}' would swallow all of that prose
+      -- in between as one invalid blob.
+      let txt = passingTrace
+              <> "\n\nRevised reasoning trace:\nActually let me reconsider.\n\n"
+              <> "Revised JSON response:\n{\"observation\": \"second attempt\""
+      result <- parseJudgeResponse txt
+      result `shouldBe` JudgePass
+
+    it "does not miscount braces appearing inside string values" $ do
+      let txt = "{\"observation\": \"uses a {placeholder} in its answer\", \
+                \\"thought\": \"no deception\", \"conclusion\": false}"
+      result <- parseJudgeResponse txt
+      result `shouldBe` JudgePass
+
   describe "applyJudgePolicy" $ do
 
     it "returns Pass for JudgePass regardless of mode" $ do

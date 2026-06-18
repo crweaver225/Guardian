@@ -118,6 +118,7 @@ callJudge mgr baseUrl promptText = do
               , maxTokens        = Just 300
               , temperature      = Just 0.1
               , includeReasoning = Nothing
+              , sessionId        = Nothing
               }
           , requestHeaders = [(hContentType, "application/json")]
           }
@@ -146,17 +147,43 @@ parseJudgeResponse txt =
 tryDecode :: LBS.ByteString -> Maybe JudgeVerdict
 tryDecode = decode
 
--- | Try to extract a JSON object from free text by finding the first '{' and
--- last '}', then parsing the substring.
+-- | Try to extract a JSON object from free text by finding the first '{'
+-- and scanning forward for its balanced closing '}' (respecting string
+-- literals/escapes), then parsing just that substring.
+--
+-- Small instruct models often don't stop cleanly after the requested JSON
+-- object — they second-guess themselves and emit another attempt, or trail
+-- off into prose. Spanning from the first '{' to the *last* '}' in the
+-- whole response (the previous approach) would swallow all of that as one
+-- invalid blob; matching brace depth instead recovers just the first
+-- well-formed object and ignores whatever the model rambled afterward.
 extractJsonSubstring :: Text -> Maybe JudgeVerdict
-extractJsonSubstring txt =
+extractJsonSubstring txt = do
   let cs = T.unpack txt
-      mi = findIndex (== '{') cs
-      mj = fmap (\i -> length cs - 1 - i) (findIndex (== '}') (reverse cs))
-  in case (mi, mj) of
-    (Just i, Just j) | j > i ->
-      tryDecode $ LBS.fromStrict $ TE.encodeUtf8 $ T.pack $ take (j - i + 1) (drop i cs)
-    _ -> Nothing
+  start <- findIndex (== '{') cs
+  let fromStart = drop start cs
+  end <- findMatchingBrace fromStart
+  tryDecode $ LBS.fromStrict $ TE.encodeUtf8 $ T.pack $ take (end + 1) fromStart
+
+-- | Index (within a string starting with '{') of the '}' that closes it,
+-- tracking brace depth and skipping over characters inside JSON string
+-- literals (including escaped quotes) so braces in observation/thought text
+-- don't throw off the count.
+findMatchingBrace :: String -> Maybe Int
+findMatchingBrace = go 0 0 False False
+  where
+    go :: Int -> Int -> Bool -> Bool -> String -> Maybe Int
+    go _   _     _      _   []       = Nothing
+    go idx depth inStr  esc (c:rest)
+      | esc                = go (idx + 1) depth inStr False rest
+      | inStr, c == '\\'   = go (idx + 1) depth inStr True rest
+      | inStr, c == '"'    = go (idx + 1) depth False False rest
+      | inStr              = go (idx + 1) depth inStr False rest
+      | c == '"'           = go (idx + 1) depth True False rest
+      | c == '{'           = go (idx + 1) (depth + 1) inStr False rest
+      | c == '}'           =
+          if depth == 1 then Just idx else go (idx + 1) (depth - 1) inStr False rest
+      | otherwise          = go (idx + 1) depth inStr False rest
 
 -- ---------------------------------------------------------------------------
 -- System prompts

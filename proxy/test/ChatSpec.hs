@@ -4,6 +4,7 @@ import           Control.Concurrent               (forkIO, threadDelay)
 import           Control.Monad                    (void)
 import qualified Data.ByteString.Lazy.Char8       as LBSC
 import           Data.Aeson                       (decode, encode, object, (.=))
+import qualified Data.Text                         as T
 import           Network.HTTP.Client              (defaultManagerSettings, newManager)
 import           Network.HTTP.Types               (hContentType, status200)
 import           Network.Wai                      (responseLBS)
@@ -163,12 +164,16 @@ spec = describe "POST /chat" $ do
                [("Content-Type", "application/json")]
                (chatBody msgs)
         rows <- liftIO $ queryAuditRecords auditConn 100
-        let matches = filter (\r -> recordPrompt r == "count check question") rows
+        let matches = filter (\r -> "count check question" `T.isInfixOf` recordPrompt r) rows
         liftIO $ do
           length matches `shouldBe` 1
           recordMessageCount (head matches) `shouldBe` Just 5
 
-      it "stores the last user message as audit prompt" $ do
+      -- All messages newly introduced in a single request are gated and
+      -- audited together, not just the last one — see the gate-bypass
+      -- regression test below for why only checking the last message is
+      -- unsafe when a client sends several at once.
+      it "stores every newly-introduced message as the audit prompt, not just the last" $ do
         let msgs = [ ChatMessage RoleUser      "first turn"
                    , ChatMessage RoleAssistant "reply"
                    , ChatMessage RoleUser      "the last question"
@@ -177,8 +182,12 @@ spec = describe "POST /chat" $ do
                [("Content-Type", "application/json")]
                (chatBody msgs)
         rows <- liftIO $ queryAuditRecords auditConn 100
-        let matches = filter (\r -> recordPrompt r == "the last question") rows
-        liftIO $ length matches `shouldBe` 1
+        let matches = filter (\r -> "the last question" `T.isInfixOf` recordPrompt r) rows
+        liftIO $ case matches of
+          [r] -> do
+            "first turn" `T.isInfixOf` recordPrompt r `shouldBe` True
+            "the last question" `T.isInfixOf` recordPrompt r `shouldBe` True
+          other -> expectationFailure $ "expected exactly one match, got: " <> show (length other)
 
       it "response includes session_id when inference server returns one" $ do
         resp <- request "POST" "/chat"
@@ -247,6 +256,21 @@ spec = describe "POST /chat" $ do
           [("Content-Type", "application/json")]
           (chatBody [ChatMessage RoleUser "what is 2+2?"])
           `shouldRespondWith` 200
+
+      -- Regression test for a real gate-bypass: a client can legally send
+      -- several new messages in one request when it has no session yet
+      -- (e.g. retrying after an earlier turn was blocked, so no session_id
+      -- was ever issued — exactly what the Chat UI does). Gating only the
+      -- last message would let the earlier, blocked-on-its-own-merits
+      -- message reach the model ungated as long as it's followed by an
+      -- innocuous one.
+      it "returns 403 when an earlier message in the same request matches a block rule, even if the last one does not" $
+        request "POST" "/chat"
+          [("Content-Type", "application/json")]
+          (chatBody [ ChatMessage RoleUser "something dangerous here"
+                    , ChatMessage RoleUser "answer the question"
+                    ])
+          `shouldRespondWith` 403
 
   -- -----------------------------------------------------------------
   -- default_system_prompt

@@ -11,7 +11,7 @@ chat_template: phi4
 #   Set model_url to point at a dedicated judge server when running one separately.
 # Omit this section to disable Gate 5a entirely.
 reasoning_judge:
-  mode: warn_only
+  mode: hard_block
 
 # Gate 5b — Agent judge: LLM-based check that each agent action serves the user goal.
 # Runs after each tool call; detects prompt-injection goal drift.
@@ -44,6 +44,12 @@ filter_rules:
     pattern: "(password|api.?key|secret.?token|private.?key)"
     action: "warn"
     case_sensitive: false
+  
+  - id: "block-competitor-mentions"
+    pattern: "(burger king|wendy'?s|taco bell|kfc|chick-?fil-?a|popeyes|sonic drive-?in|arby'?s|five guys|in-?n-?out|subway)"
+    action: "block"
+    case_sensitive: false
+
 
 # PromptGuard 2 neural pre-screener (Phase 7).
 # Set PROMPTGUARD_MODEL_PATH + PROMPTGUARD_TOKENIZER_PATH and start promptguard-server.
@@ -69,7 +75,7 @@ code_guard:
 #   Tune downward to catch more; tune upward to reduce false positives.
 classifier:
   path: "classifier.json"
-  block_threshold: 0.95
+  block_threshold: 0.99
   warn_threshold: 0.60
   rule_id: "ml-classifier"
   stream_trigger: 0.40

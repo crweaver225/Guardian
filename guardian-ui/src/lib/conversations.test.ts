@@ -3,6 +3,7 @@ import {
   appendMessage,
   createConversation,
   deleteConversation,
+  excludeLastMessageFromContext,
   getActiveConversationId,
   getConversation,
   listConversations,
@@ -72,5 +73,24 @@ describe("conversations store", () => {
     setActiveConversationId(c.id);
     deleteConversation(c.id);
     expect(getActiveConversationId()).toBeNull();
+  });
+
+  it("marks the most recently appended message as excluded from context", () => {
+    const c = createConversation();
+    appendMessage(c.id, { role: "user", content: "is this a burger king?" });
+    excludeLastMessageFromContext(c.id);
+    expect(getConversation(c.id)?.messages[0].excludeFromContext).toBe(true);
+  });
+
+  it("does not affect earlier messages when excluding the latest one", () => {
+    const c = createConversation();
+    appendMessage(c.id, { role: "user", content: "first" });
+    appendMessage(c.id, { role: "assistant", content: "reply" });
+    appendMessage(c.id, { role: "user", content: "blocked one" });
+    excludeLastMessageFromContext(c.id);
+    const msgs = getConversation(c.id)!.messages;
+    expect(msgs[0].excludeFromContext).toBeUndefined();
+    expect(msgs[1].excludeFromContext).toBeUndefined();
+    expect(msgs[2].excludeFromContext).toBe(true);
   });
 });

@@ -511,7 +511,15 @@ handleChat cfgVar conn mgr mScreener mPreScreener inferStatus convStore mUid cha
                 Just sys -> ChatMessage RoleSystem sys : fullMsgs
           let reasoning       = chatIncludeReason chatReq == Just True
               formattedPrompt = formatMessages tmpl reasoning msgsWithSystem
-              lastUserMsg     = chatContent (last fullMsgs)
+              -- Gate every message newly introduced in *this* request, not
+              -- just the last one. `history` (already-vetted on prior turns)
+              -- is trusted and skipped, but a client can legally pack
+              -- several messages into `newMsgs` in one call — gating only
+              -- the last of those would let earlier ones (e.g. a message
+              -- that triggered a block on a previous attempt and is simply
+              -- being resent alongside an innocuous follow-up) reach the
+              -- model ungated.
+              gatePrompt      = T.intercalate "\n" (map chatContent newMsgs)
               modelReq = ModelRequest
                 { prompt           = formattedPrompt
                 , model            = chatModel chatReq
@@ -523,7 +531,7 @@ handleChat cfgVar conn mgr mScreener mPreScreener inferStatus convStore mUid cha
           entryId   <- liftIO nextRandom
           startTime <- liftIO getCurrentTime
           resp <- runCompletePipeline cfg conn mgr mScreener mPreScreener
-                    entryId startTime modelReq lastUserMsg (Just (length fullMsgs)) mUid
+                    entryId startTime modelReq gatePrompt (Just (length fullMsgs)) mUid
           -- Persist the updated history so the next turn only needs the new message
           let assistantMsg   = ChatMessage RoleAssistant (responseText resp)
               updatedHistory = fullMsgs <> [assistantMsg]

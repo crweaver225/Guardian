@@ -148,6 +148,7 @@ export interface ChatTurnRequest {
   messages: ChatTurnMessage[];
   include_reasoning?: boolean;
   session_id?: string;
+  max_tokens?: number;
 }
 
 export interface ChatTurnResponse {

@@ -9,6 +9,13 @@ export interface StoredChatMessage {
   content: string;
   reasoningTrace?: string;
   blocked?: boolean;
+  // Set on the user message that triggered a gate block. It still renders
+  // normally in the thread (unlike `blocked`, which renders as a notice
+  // bubble), but is never replayed to the server again — a blocked message
+  // never established a session, so without this the client would resend
+  // the full local history (including the blocked message) on every
+  // subsequent turn and get re-blocked forever.
+  excludeFromContext?: boolean;
 }
 
 export interface Conversation {
@@ -72,6 +79,18 @@ export function appendMessage(id: string, message: StoredChatMessage): Conversat
   conversation.updatedAt = Date.now();
   writeAll(conversations);
   return conversation;
+}
+
+// Marks the most recently appended message as excluded from future
+// resends — call right after appending a blocked-gate notice, to exclude
+// the user message that triggered it.
+export function excludeLastMessageFromContext(id: string): void {
+  const conversations = readAll();
+  const conversation = conversations.find((c) => c.id === id);
+  if (!conversation || conversation.messages.length === 0) return;
+  const last = conversation.messages[conversation.messages.length - 1];
+  last.excludeFromContext = true;
+  writeAll(conversations);
 }
 
 export function setSessionId(id: string, sessionId: string | null): void {

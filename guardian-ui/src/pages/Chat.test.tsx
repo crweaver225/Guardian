@@ -96,6 +96,37 @@ describe("Chat page", () => {
     );
   });
 
+  it("does not resend a blocked message as context on the next turn", async () => {
+    mockedSendChatTurn
+      .mockRejectedValueOnce({
+        isAxiosError: true,
+        response: {
+          status: 403,
+          data: { rule_id: "block-competitor-mentions", explanation: "Blocked by rule" },
+        },
+      })
+      .mockResolvedValueOnce({
+        message: { role: "assistant", content: "second reply" },
+        session_id: "sess-1",
+      });
+
+    render(<Chat />);
+    await sendMessage("is this a burger king?");
+    await waitFor(() =>
+      expect(screen.getByText(/blocked by filter rule/i)).toBeInTheDocument()
+    );
+
+    await sendMessage("answer the question");
+    await screen.findByText("second reply");
+
+    // No session was ever established by the blocked turn, so this still
+    // looks like a "first turn" to the client — but the blocked message
+    // must not be replayed as part of that history.
+    const [reqArg] = mockedSendChatTurn.mock.calls[1];
+    expect(reqArg.session_id).toBeUndefined();
+    expect(reqArg.messages).toEqual([{ role: "user", content: "answer the question" }]);
+  });
+
   it("renders the reasoning trace collapsed by default", async () => {
     mockedSendChatTurn.mockResolvedValueOnce({
       message: { role: "assistant", content: "the answer" },

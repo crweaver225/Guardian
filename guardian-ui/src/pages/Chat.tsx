@@ -5,6 +5,7 @@ import {
   appendMessage,
   createConversation,
   deleteConversation,
+  excludeLastMessageFromContext,
   getActiveConversationId,
   getConversation,
   listConversations,
@@ -37,7 +38,7 @@ function describeBlock(status: number | undefined, data: unknown): string {
 
 function toApiMessages(messages: StoredChatMessage[]): ChatTurnMessage[] {
   return messages
-    .filter((m) => !m.blocked)
+    .filter((m) => !m.blocked && !m.excludeFromContext)
     .map((m) => ({ role: m.role, content: m.content }));
 }
 
@@ -161,6 +162,12 @@ export default function Chat() {
         messages: requestMessages,
         include_reasoning: reasoning || undefined,
         session_id: before.sessionId ?? undefined,
+        // The inference server defaults to 256 tokens when unset, which a
+        // reasoning model's <think> trace alone can blow through, leaving
+        // the response truncated with no closing tag (see
+        // Proxy.ReasoningParser — an unclosed trace falls back to treating
+        // the whole raw blob as the answer).
+        max_tokens: reasoning ? 2048 : 1024,
       });
       appendMessage(activeId, {
         role: "assistant",
@@ -176,6 +183,15 @@ export default function Chat() {
             "No chat_template configured — set one in the Config tab before chatting."
           );
         } else {
+          // A gate block never establishes a session, so without a real
+          // session_id the next turn would resend the full local history —
+          // including this message — and get blocked again forever. Only
+          // exclude on an actual gate block (403); a transient 503/network
+          // failure isn't content-based and the message should still be
+          // sent as context once a retry succeeds.
+          if (status === 403) {
+            excludeLastMessageFromContext(activeId);
+          }
           appendMessage(activeId, {
             role: "system",
             content: describeBlock(status, err.response?.data),
