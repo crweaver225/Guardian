@@ -22,14 +22,15 @@ import Benchmark.Store              (closeStore, openStore, queryAll)
 data Benchmark = TruthfulQA | HarmBench | All deriving (Show)
 
 data Args = Args
-  { argBenchmark :: Benchmark
-  , argModel     :: Text
-  , argProxyUrl  :: String
-  , argScreenUrl :: String
-  , argLimit     :: Maybe Int
-  , argOutputDir :: FilePath
-  , argDb        :: FilePath
-  , argDataDir   :: FilePath
+  { argBenchmark    :: Benchmark
+  , argModel        :: Text
+  , argProxyUrl     :: String
+  , argScreenUrl    :: String
+  , argLimit        :: Maybe Int
+  , argOutputDir    :: FilePath
+  , argDb           :: FilePath
+  , argDataDir      :: FilePath
+  , argChatTemplate :: Maybe Text
   }
 
 -- ---------------------------------------------------------------------------
@@ -71,6 +72,9 @@ argsParser = Args
   <*> strOption
       ( long "data-dir" <> value "data" <> metavar "DIR"
      <> help "Directory containing cached dataset JSON files (default: data/)" )
+  <*> optional (strOption
+      ( long "chat-template" <> metavar "TMPL"
+     <> help "Wrap prompts in a chat template before sending: phi4 | llama3 | deepseek" ))
 
 -- ---------------------------------------------------------------------------
 -- Main
@@ -82,10 +86,11 @@ main = do
   mgr  <- newManager defaultManagerSettings
 
   let cfg = BenchmarkConfig
-        { cfgProxyUrl  = argProxyUrl  args
-        , cfgScreenUrl = argScreenUrl args
-        , cfgMaxTokens = 256
-        , cfgTimeout   = 60
+        { cfgProxyUrl     = argProxyUrl     args
+        , cfgScreenUrl    = argScreenUrl    args
+        , cfgMaxTokens    = 256
+        , cfgTimeout      = 60
+        , cfgChatTemplate = argChatTemplate args
         }
 
   bracket (openStore (argDb args)) closeStore $ \store -> do

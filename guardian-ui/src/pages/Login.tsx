@@ -14,7 +14,7 @@ export default function Login() {
       return;
     }
     login(apiKey.trim());
-    navigate("/dashboard");
+    navigate("/chat");
   }
 
   return (

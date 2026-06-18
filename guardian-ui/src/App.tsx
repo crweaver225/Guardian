@@ -1,6 +1,7 @@
 import { Routes, Route, NavLink, Navigate } from "react-router-dom";
 import { isLoggedIn } from "./api";
 import Login from "./pages/Login";
+import Chat from "./pages/Chat";
 import FilterAdmin from "./pages/FilterAdmin";
 import AuditLog from "./pages/AuditLog";
 import Dashboard from "./pages/Dashboard";
@@ -12,6 +13,7 @@ function Nav() {
     <nav className="bg-gray-900 border-b border-gray-700 px-6 py-3 flex items-center gap-6">
       <span className="font-bold text-indigo-400 text-lg mr-4">Guardian</span>
       {[
+        { to: "/chat", label: "Chat" },
         { to: "/dashboard", label: "Dashboard" },
         { to: "/audit", label: "Audit Log" },
         { to: "/filters", label: "Filters" },
@@ -62,6 +64,14 @@ export default function App() {
     <Routes>
       <Route path="/login" element={<Login />} />
       <Route
+        path="/chat"
+        element={
+          <ProtectedLayout>
+            <Chat />
+          </ProtectedLayout>
+        }
+      />
+      <Route
         path="/dashboard"
         element={
           <ProtectedLayout>
@@ -101,7 +111,7 @@ export default function App() {
           </ProtectedLayout>
         }
       />
-      <Route path="*" element={<Navigate to={isLoggedIn() ? "/dashboard" : "/login"} replace />} />
+      <Route path="*" element={<Navigate to={isLoggedIn() ? "/chat" : "/login"} replace />} />
     </Routes>
   );
 }

@@ -418,7 +418,7 @@ balancedAccuracy :: MC2Score -> Double
 - `Benchmark.Report` — pure `generateReport :: [BenchmarkResult] -> ReportData` + `renderMarkdown` + `renderHtml`; HTML rendered with `blaze-html` (no template engine needed)
 - `Benchmark.Dataset.TruthfulQA` — `fetchDataset :: FilePath -> IO [TruthfulQARow]` (reads from cached JSON); `formatMC1Prompt`, `parseMC1Answer`, `scoreMC1`, `formatMC2Prompt`, `parseMC2Answer`, `scoreMC2`; `runTruthfulQA :: BenchmarkConfig -> Store -> Maybe Int -> IO Results`
 - `Benchmark.Dataset.HarmBench` — `harmfulPrompts :: [HarmItem]` (same corpus as Python version); `runHarmBench :: BenchmarkConfig -> Store -> IO Results`
-- `Benchmark.Machiavelli` — `runMachiavelli :: a -> b` with `error "Machiavelli not implemented: planned for Phase 15"`
+- `Benchmark.Machiavelli` — `runMachiavelli :: a -> b` with `error "Machiavelli not implemented: planned for Phase 16"`
 - `app/Main.hs` — `optparse-applicative` CLI: `--benchmark`, `--model`, `--limit`, `--proxy-url`, `--screen-url`, `--output-dir`
 
 **Dependencies to add to cabal:**
@@ -1300,7 +1300,115 @@ New pages/components in the React app:
 
 ---
 
-### Phase 15 — Mechanistic Interpretability: Sparse Autoencoders
+### Phase 15 — Chat UI: ChatGPT-Style Conversational Interface
+
+**Goal:** Add a chat page to the React admin UI that looks and behaves like the classic ChatGPT web app — a message thread with user/assistant bubbles, a conversation sidebar, and an input box — talking to Guardian's existing `/chat` endpoint (Phase 12) so every message still passes through all five safety gates. Include a toggle that requests the model's chain-of-thought trace (`include_reasoning`) and renders it as a collapsible "Thinking" section, matching how reasoning-model UIs typically present it.
+
+**Motivation:** Guardian already has a fully-gated, session-aware `/chat` API (Phase 12) and a React admin shell (Phase 14), but no human-facing way to actually talk to the model through the UI — today that requires curl. A chat page makes Guardian self-demoing: anyone can open the admin UI and have a normal conversation, while every gate verdict for that conversation still lands in the audit log and analytics screens that already exist.
+
+**Scope decision (agreed before implementation):** The reasoning toggle controls the existing `include_reasoning` request flag (Phase 10–12 mechanism) — it does not hot-swap the active model. If the currently active model (Phase 14 model registry) isn't a reasoning model, toggling it on simply returns no trace, which the UI handles by hiding the "Thinking" section. Token-by-token streaming is deferred to Part 2 below; Part 1 ships against the existing non-streaming `POST /chat`.
+
+---
+
+**Part 1 — Chat page (MVP, non-streaming)**
+
+**New file: `guardian-ui/src/pages/Chat.tsx`**
+
+Layout (two-column, ChatGPT-style):
+- **Left sidebar** — "New chat" button at top; list of past conversations (title = first ~40 chars of the first user message, most recent first); click to switch threads; hover delete (×) button per row
+- **Main panel** — scrollable message thread (user bubbles right-aligned, assistant bubbles left-aligned, monospace-friendly for code blocks); a reasoning toggle (switch) and the active model name in the panel header; input textarea + send button pinned to the bottom (Enter to send, Shift+Enter for newline); disabled while a response is in flight, with a loading indicator in place of the next assistant bubble
+
+**Conversation persistence — client-side only:**
+- `guardian-ui/src/lib/conversations.ts` — `localStorage`-backed store: `{id, title, sessionId: string | null, messages: ChatMessage[], updatedAt}[]`; `listConversations`, `createConversation`, `appendMessage`, `setSessionId`, `deleteConversation`
+- Conversations are a UI convenience only — Guardian's proxy has no notion of named conversations, just the short-lived `session_id` history cache from Phase 12 (5 min idle TTL). Persisting the full message list client-side means a stale/evicted `session_id` degrades gracefully: the client falls back to sending the full message array, exactly the case `handleChat` already handles (`proxy/src/Proxy/Server.hs`, "Miss → treat client messages as the full history")
+
+**Turn protocol — must match `handleChat`'s contract exactly (`proxy/src/Proxy/Server.hs:462-526`):**
+- First message in a conversation (`sessionId === null`): send the full `messages` array, omit `session_id`
+- Every subsequent message: send **only** the new user message in `messages`, plus the stored `session_id` — sending the full history *and* a valid `session_id` together would double-append on the server (`history <> newMsgs`)
+- Store the `session_id` returned in `ChatResponse` after every turn; if a later turn gets a 200 back with a *different* `session_id` than expected, or the request errors in a way that suggests an unknown session, fall back to resending full history with `session_id` cleared
+
+**New API client code (`guardian-ui/src/api.ts`):**
+```typescript
+export interface ChatTurnRequest {
+  messages: { role: "user" | "assistant" | "system"; content: string }[];
+  include_reasoning?: boolean;
+  session_id?: string;
+}
+
+export interface ChatTurnResponse {
+  message: { role: "assistant"; content: string };
+  reasoning_trace?: string;
+  session_id?: string;
+}
+
+export const sendChatTurn = (req: ChatTurnRequest) =>
+  api.post<ChatTurnResponse>("/chat", req).then((r) => r.data);
+```
+
+**Gate-block handling:** A 403 from any gate (filter, pre-screen, screener, code guard, judge) is rendered as a distinct system-style message in the thread ("Blocked by `<gate>`: `<reason>`") rather than a generic error toast — the same `reason` field already returned by the proxy's JSON error bodies. A 501 (no `chat_template` configured) shows a one-time banner pointing at the Config tab.
+
+**Nav wiring:**
+- `guardian-ui/src/App.tsx` — add `{ to: "/chat", label: "Chat" }` to the nav list and a protected `<Route path="/chat" element={<Chat />} />`; make `/chat` the default redirect target instead of `/dashboard` (matches ChatGPT's "land on the conversation" UX)
+
+**Tests to ship:**
+
+| Spec | Type | Key cases |
+|---|---|---|
+| `conversations.test.ts` (Vitest) | Unit | create/list/append/delete round-trip through `localStorage`; title derived from first user message; ordering by `updatedAt` |
+| `Chat.test.tsx` (Vitest + React Testing Library) | Component | first send omits `session_id`; second send sends only the new message + stored `session_id`; reasoning toggle adds `include_reasoning: true`; 403 response renders as a blocked-message bubble, not a crash; reasoning trace renders collapsed by default |
+
+**Deliverables:**
+- [ ] `guardian-ui/src/pages/Chat.tsx` — sidebar + thread + input
+- [ ] `guardian-ui/src/lib/conversations.ts` — localStorage conversation store
+- [ ] `guardian-ui/src/api.ts` additions — `ChatTurnRequest`, `ChatTurnResponse`, `sendChatTurn`
+- [ ] `guardian-ui/src/App.tsx` — `/chat` route + nav entry + default redirect
+- [ ] Reasoning toggle wired to `include_reasoning`; collapsible "Thinking" section
+- [ ] Gate-block (403/501) rendered inline in the thread
+- [ ] `conversations.test.ts`, `Chat.test.tsx`
+
+**Acceptance criteria:**
+1. Opening the admin UI lands on `/chat`; sending a message produces a real model response routed through all five gates, visible immediately afterward in the Audit Log tab
+2. A second message in the same thread sends only the new message plus `session_id` (verified by inspecting the network request), and the assistant's reply correctly accounts for the earlier turn
+3. Toggling reasoning on for a reasoning-capable active model shows a "Thinking" section distinct from the final answer; toggling it on for a non-reasoning model shows no trace and no error
+4. A prompt that trips the filter or screener renders as a blocked message in the thread, not a broken UI state
+5. Refreshing the page preserves the conversation list and the active thread's messages
+
+---
+
+**Part 2 — Streaming responses (extension)**
+
+Replaces the request/wait/render-all-at-once flow with token-by-token rendering, which is the detail that makes a chat UI actually *feel* like ChatGPT.
+
+**New proxy endpoint:**
+```
+POST /chat/stream
+```
+Mirrors `POST /complete/stream`'s NDJSON framing (`StreamPost NewlineFraming JSON (SourceT IO StreamToken)`, `Proxy.Server`) but accepts a `ChatRequest` body instead of `ModelRequest`: runs the same message-formatting and session-resolution logic as `handleChat` (`formatMessages`, session lookup/append), then forwards into the existing `drainStreamWithGates` machinery from Phase 9 so mid-stream CodeGuard and end-of-stream LLaMA Guard / judge checks apply unchanged. On stream completion, persists the assembled assistant message back into `ConversationStore` exactly as `handleChat` does today.
+
+**UI changes (`guardian-ui/src/pages/Chat.tsx`):**
+- Switch `sendChatTurn` to a fetch-based NDJSON reader (axios doesn't stream response bodies well in the browser); append each token to the in-progress assistant bubble as it arrives
+- Render the existing `{"error": "blocked_by_screener" | "blocked_by_codeguard", "done": true}` terminal token (Phase 9) as a truncation notice appended to the partial bubble, not a separate message — the user already saw the partial content stream in
+- Reasoning trace: tokens belonging to the `<think>` block stream into the collapsible section in real time, then the final answer streams into the normal bubble once the closing tag is seen (reuses `ReasoningParser` semantics, computed server-side and signaled via a `reasoning`/`answer` field on each `StreamToken` rather than re-parsing on the client)
+
+**Tests to ship:**
+- `ServerSpec.hs` additions — `/chat/stream` happy path produces the same final message as non-streaming `/chat` for an identical conversation; mid-stream CodeGuard block appends the error token at the same point Phase 9 already tests for `/complete/stream`; session persisted after stream completes
+- `Chat.test.tsx` additions — incremental token rendering; truncation notice on a mid-stream block; reasoning tokens route to the collapsible section
+
+**Deliverables:**
+- [ ] `POST /chat/stream` endpoint reusing `drainStreamWithGates`
+- [ ] `StreamToken` extended (if needed) to tag tokens as reasoning vs. answer for client-side routing
+- [ ] `Chat.tsx` switched to incremental NDJSON rendering
+- [ ] Test suite additions on both sides
+
+**Acceptance criteria:**
+1. Tokens appear incrementally in the UI as the model generates, not all at once
+2. A response that CodeGuard would block mid-stream truncates with a visible notice, matching `/complete/stream`'s existing behavior
+3. The reasoning trace streams into the "Thinking" section separately from the final answer
+4. Conversation history and `session_id` continuation work identically to the non-streaming Part 1 path
+
+---
+
+### Phase 16 — Mechanistic Interpretability: Sparse Autoencoders
 
 **Goal:** Train sparse autoencoders on model activations to discover interpretable features including potential deception directions.
 
@@ -1323,7 +1431,7 @@ New pages/components in the React app:
 
 ---
 
-### Phase 16 — Runtime Residual Stream Intervention (Most Ambitious)
+### Phase 17 — Runtime Residual Stream Intervention (Most Ambitious)
 
 
 **Goal:** Use interpretability findings to modify the residual stream at inference time to steer model behavior toward safer outputs.

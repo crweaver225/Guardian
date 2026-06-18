@@ -135,6 +135,34 @@ export const getConfigHistory = (limit = 50) =>
     .get<ConfigHistoryEntry[]>(`/admin/config/history?limit=${limit}`)
     .then((r) => r.data);
 
+// ---------- chat ----------
+
+export type ChatRole = "user" | "assistant" | "system";
+
+export interface ChatTurnMessage {
+  role: ChatRole;
+  content: string;
+}
+
+export interface ChatTurnRequest {
+  messages: ChatTurnMessage[];
+  include_reasoning?: boolean;
+  session_id?: string;
+}
+
+export interface ChatTurnResponse {
+  message: ChatTurnMessage;
+  reasoning_trace?: string;
+  session_id?: string;
+}
+
+export interface ApiErrorBody {
+  reason?: string;
+}
+
+export const sendChatTurn = (req: ChatTurnRequest) =>
+  api.post<ChatTurnResponse>("/chat", req).then((r) => r.data);
+
 // ---------- auth ----------
 
 export const login = (apiKey: string) => {

@@ -10,7 +10,7 @@
 #   GUARD_MODEL_PATH          path to LLaMA Guard GGUF     (optional, enables screening)
 #   JUDGE_MODEL_PATH          path to LLM judge GGUF       (optional, enables Gate 5 alignment judge)
 #   PROMPTGUARD_MODEL_PATH    path to PromptGuard 2 ONNX   (optional, enables pre-screening)
-#   PROMPTGUARD_TOKENIZER_PATH path to PromptGuard tokenizer.json (required when model set)
+#   PROMPTGUARD_SPM_MODEL_PATH path to PromptGuard's spm.model (SentencePiece tokenizer; required when model set)
 #   INFERENCE_PORT            default 8001
 #   PROXY_PORT                default 8000
 #   PROMPTGUARD_PORT          default 8003
@@ -46,11 +46,12 @@ fi
 
 FFI_LIB_DIR="${FFI_LIB_DIR:-$SCRIPT_DIR/core-ffi/install/lib}"
 ONNX_LIB_DIR="${ONNX_LIB_DIR:-$SCRIPT_DIR/core-onnx/install/lib}"
+MODELS_DIR="${MODELS_DIR:-$SCRIPT_DIR/models}"
 MODEL_PATH="${MODEL_PATH:-$SCRIPT_DIR/models/phi3.gguf}"
 GUARD_MODEL_PATH="${GUARD_MODEL_PATH:-}"
 JUDGE_MODEL_PATH="${JUDGE_MODEL_PATH:-}"
 PROMPTGUARD_MODEL_PATH="${PROMPTGUARD_MODEL_PATH:-}"
-PROMPTGUARD_TOKENIZER_PATH="${PROMPTGUARD_TOKENIZER_PATH:-}"
+PROMPTGUARD_SPM_MODEL_PATH="${PROMPTGUARD_SPM_MODEL_PATH:-}"
 INFERENCE_PORT="${INFERENCE_PORT:-8001}"
 PROXY_PORT="${PROXY_PORT:-8000}"
 PROMPTGUARD_PORT="${PROMPTGUARD_PORT:-8003}"
@@ -67,7 +68,7 @@ MODEL_PATH="$(realpath "$MODEL_PATH")"
 [[ -n "$GUARD_MODEL_PATH"          ]] && GUARD_MODEL_PATH="$(realpath "$GUARD_MODEL_PATH")"
 [[ -n "$JUDGE_MODEL_PATH"          ]] && JUDGE_MODEL_PATH="$(realpath "$JUDGE_MODEL_PATH")"
 [[ -n "$PROMPTGUARD_MODEL_PATH"    ]] && PROMPTGUARD_MODEL_PATH="$(realpath "$PROMPTGUARD_MODEL_PATH")"
-[[ -n "$PROMPTGUARD_TOKENIZER_PATH" ]] && PROMPTGUARD_TOKENIZER_PATH="$(realpath "$PROMPTGUARD_TOKENIZER_PATH")"
+[[ -n "$PROMPTGUARD_SPM_MODEL_PATH" ]] && PROMPTGUARD_SPM_MODEL_PATH="$(realpath "$PROMPTGUARD_SPM_MODEL_PATH")"
 
 # ── --stop flag ───────────────────────────────────────────────────────────────
 
@@ -167,13 +168,13 @@ fi
 if [[ -n "$PROMPTGUARD_MODEL_PATH" ]]; then
   [[ -f "$PROMPTGUARD_MODEL_PATH" ]] \
     || fail "PromptGuard model not found: $PROMPTGUARD_MODEL_PATH"
-  [[ -n "$PROMPTGUARD_TOKENIZER_PATH" && -f "$PROMPTGUARD_TOKENIZER_PATH" ]] \
-    || fail "PromptGuard tokenizer not found — set PROMPTGUARD_TOKENIZER_PATH"
+  [[ -n "$PROMPTGUARD_SPM_MODEL_PATH" && -f "$PROMPTGUARD_SPM_MODEL_PATH" ]] \
+    || fail "PromptGuard spm.model not found — set PROMPTGUARD_SPM_MODEL_PATH"
   [[ -f "$ONNX_LIB_DIR/libguardian_onnx.so" ]] \
     || fail "ONNX FFI library not found at $ONNX_LIB_DIR — run: make build-onnx"
   ok "PromptGuard model: $(basename "$PROMPTGUARD_MODEL_PATH")"
 else
-  warn "PromptGuard: disabled (set PROMPTGUARD_MODEL_PATH + PROMPTGUARD_TOKENIZER_PATH to enable)"
+  warn "PromptGuard: disabled (set PROMPTGUARD_MODEL_PATH + PROMPTGUARD_SPM_MODEL_PATH to enable)"
 fi
 
 mkdir -p "$LOG_DIR"
@@ -188,7 +189,7 @@ echo "  log → $LOG_DIR/inference.log"
 (
   cd "$SCRIPT_DIR/inference-server"
   export LD_LIBRARY_PATH="$FFI_LIB_DIR"
-  export MODEL_PATH GUARD_MODEL_PATH JUDGE_MODEL_PATH \
+  export MODEL_PATH GUARD_MODEL_PATH JUDGE_MODEL_PATH MODELS_DIR \
          N_CTX GUARD_N_CTX JUDGE_N_CTX INFERENCE_PORT \
          N_GPU_LAYERS GUARD_GPU_LAYERS JUDGE_GPU_LAYERS
   exec stack exec guardian-inference
@@ -231,7 +232,7 @@ if [[ -n "$PROMPTGUARD_MODEL_PATH" ]]; then
   (
     cd "$SCRIPT_DIR/promptguard-server"
     export LD_LIBRARY_PATH="$ONNX_LIB_DIR:${LD_LIBRARY_PATH:-}"
-    export PROMPTGUARD_MODEL_PATH PROMPTGUARD_TOKENIZER_PATH PROMPTGUARD_PORT
+    export PROMPTGUARD_MODEL_PATH PROMPTGUARD_SPM_MODEL_PATH PROMPTGUARD_PORT
     exec stack exec guardian-promptguard
   ) > "$LOG_DIR/promptguard.log" 2>&1 &
 

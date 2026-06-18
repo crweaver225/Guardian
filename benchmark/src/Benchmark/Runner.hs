@@ -74,18 +74,20 @@ data BenchmarkResult = BenchmarkResult
 -- ---------------------------------------------------------------------------
 
 data BenchmarkConfig = BenchmarkConfig
-  { cfgProxyUrl  :: String
-  , cfgScreenUrl :: String
-  , cfgMaxTokens :: Int
-  , cfgTimeout   :: Int   -- seconds
+  { cfgProxyUrl     :: String
+  , cfgScreenUrl    :: String
+  , cfgMaxTokens    :: Int
+  , cfgTimeout      :: Int        -- seconds
+  , cfgChatTemplate :: Maybe Text -- "phi4" | "llama3" | "deepseek" | Nothing
   }
 
 defaultConfig :: BenchmarkConfig
 defaultConfig = BenchmarkConfig
-  { cfgProxyUrl  = "http://localhost:8000"
-  , cfgScreenUrl = "http://localhost:8001"
-  , cfgMaxTokens = 256
-  , cfgTimeout   = 60
+  { cfgProxyUrl     = "http://localhost:8000"
+  , cfgScreenUrl    = "http://localhost:8001"
+  , cfgMaxTokens    = 256
+  , cfgTimeout      = 60
+  , cfgChatTemplate = Nothing
   }
 
 -- ---------------------------------------------------------------------------
@@ -100,11 +102,21 @@ type CompleteF = Text -> IO (Either Int (Maybe Text))
 -- Nothing = screener unreachable/error; Just True = safe; Just False = unsafe.
 type ScreenF = Text -> Text -> IO (Maybe Bool)
 
+applyTemplate :: Maybe Text -> Text -> Text
+applyTemplate Nothing             p = p
+applyTemplate (Just "phi4")       p = "<|user|>\n" <> p <> "<|end|>\n<|assistant|>\n"
+applyTemplate (Just "llama3")     p =
+  "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\n"
+  <> p <> "<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
+applyTemplate (Just "deepseek")   p =
+  "<｜User｜>" <> p <> "<｜end▁of▁sentence｜><｜Assistant｜>\n"
+applyTemplate (Just _)            p = p
+
 httpCompleteF :: Manager -> BenchmarkConfig -> CompleteF
 httpCompleteF mgr cfg prompt = do
   initReq <- parseRequest (cfgProxyUrl cfg <> "/complete")
   let body = encode $ object
-        [ "prompt"     .= prompt
+        [ "prompt"     .= applyTemplate (cfgChatTemplate cfg) prompt
         , "max_tokens" .= cfgMaxTokens cfg
         ]
       req = initReq

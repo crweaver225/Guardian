@@ -147,8 +147,10 @@ handleCompleteStream modelMVar req = do
     temp   = fromMaybe 0.7 (temperature req)
 
 -- | Screen a prompt+response pair using the LLaMA Guard model.
+-- Returns 503 when no guard model is loaded so callers can distinguish
+-- "screener unavailable" from a genuine safe verdict.
 handleScreen :: Maybe Model -> ScreenRequest -> Handler ScreeningResult
-handleScreen Nothing _ = pure ScreeningResult { srSafe = True, srCategory = Nothing }
+handleScreen Nothing _ = throwError err503 { errBody = "guard model not loaded" }
 handleScreen (Just guardModel) req = do
   let guardPrompt = formatGuardPrompt (screenPrompt req) (screenResponse req)
   result <- liftIO $ try @SomeException $

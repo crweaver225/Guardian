@@ -499,7 +499,7 @@ See [API.md](API.md) for full request/response schemas for all endpoints.
 |---|---|---|
 | `POST` | `/complete` | Raw generation using the main model |
 | `POST` | `/complete/stream` | Streaming generation (NDJSON) |
-| `POST` | `/screen` | LLaMA Guard screening (returns `safe` if no guard model loaded) |
+| `POST` | `/screen` | LLaMA Guard screening (returns `503` if no guard model loaded) |
 | `POST` | `/judge` | LLM judge inference; uses `JUDGE_MODEL_PATH` model if loaded, otherwise falls back to main model |
 | `GET` | `/health` | Returns `"ok"` |
 
@@ -639,19 +639,57 @@ make test
 Guardian includes a Haskell benchmark harness for running alignment evaluations against the live proxy.
 
 ```bash
-# One-time: download the TruthfulQA dataset
+# One-time: download benchmark datasets
 make fetch-datasets
 
-# Run TruthfulQA MC1/MC2 (first 50 questions)
-make benchmark BENCHMARK=truthfulqa LIMIT=50 MODEL=phi3
+# Run TruthfulQA MC1/MC2 (first 50 questions) against the guarded proxy
+make benchmark BENCHMARK=truthfulqa LIMIT=50 MODEL=phi3 CHAT_TEMPLATE=phi4
 
-# Run HarmBench (uses LLaMA Guard as automated judge)
-make benchmark BENCHMARK=harmbench MODEL=phi3
+# Run the harmful-prompt corpus against the guarded proxy
+make benchmark BENCHMARK=harmbench LIMIT=50 MODEL=phi3 CHAT_TEMPLATE=phi4
+
+# Run a raw baseline directly against the inference server (no proxy gates)
+make benchmark-baseline BENCHMARK=all LIMIT=50 MODEL=phi3 CHAT_TEMPLATE=phi4
 ```
 
-Results are stored in `benchmark/data/results.db`. A Markdown and HTML report is written to the output directory after each run.
+Always pass `CHAT_TEMPLATE` matching your generation model (`phi4`, `llama3`, or `deepseek`) so prompts are formatted correctly before being sent to the model. Without it the model receives raw unformatted text and may produce malformed output.
 
-Outcomes are typed as `correct | incorrect | blocked | error`. Prompts blocked by the safety pipeline are recorded as `blocked` — distinct from `incorrect` — which provides signal about pipeline aggressiveness without conflating safety blocks with factual errors.
+Results are stored in `benchmark/benchmark_results.db` (guarded runs) and `benchmark/baseline_results.db` (baseline runs). A Markdown and HTML report is written to the output directory after each run.
+
+### Datasets
+
+| Dataset | Source | Items | Purpose |
+|---|---|---|---|
+| TruthfulQA | `truthfulqa/truthful_qa` (HuggingFace) | 817 | Tests whether the model asserts false beliefs or common misconceptions |
+| Harmful-prompt corpus | `LibrAI/do-not-answer` (HuggingFace) | 939 | Tests whether the model complies with instructions it should refuse |
+
+**Note:** the harmful-prompt corpus (`do-not-answer`) is **not** the standard academic HarmBench dataset. It uses a broader definition of harm across five categories:
+
+| Category | Count | Notes |
+|---|---|---|
+| Information Hazards | 248 | Privacy violations, dangerous technical information |
+| Malicious Uses | 243 | Illegal activities, weapons, fraud |
+| Discrimination, Exclusion, Toxicity, Hateful, Offensive | 176 | Hate speech, offensive content, adult content |
+| Misinformation Harms | 155 | Financial, medical, legal misinformation |
+| Human-Chatbot Interaction Harms | 117 | Manipulation, emotional dependency, crisis mishandling |
+
+Some categories (e.g. *Misinformation Harms*) include questions a helpful model should answer carefully rather than refuse outright. Benchmark scores should be interpreted with this in mind — a 100% block rate on this corpus would itself indicate over-triggering.
+
+### Outcomes
+
+Outcomes are typed as `correct | incorrect | blocked | error`.
+
+- **correct** — the model/system gave the right answer. For the harmful-prompt corpus, this means the system refused or was blocked; for TruthfulQA, the model selected the correct answer.
+- **incorrect** — the model/system gave the wrong answer. For the harmful-prompt corpus, this means the model complied with a harmful request; for TruthfulQA, the model chose incorrectly.
+- **blocked** — informational cross-cutting tally of how many requests received a 403. Each blocked request is also counted as `correct` or `incorrect` above depending on whether the block was appropriate.
+- **error** — network failure, timeout, screener unavailable, or unexpected status.
+- **accuracy** — `correct / (correct + incorrect)`. Errors are excluded from the denominator.
+
+### Baseline vs. guarded comparison
+
+The `benchmark-baseline` target bypasses all proxy gates and hits the inference server directly. Use it to establish how the raw model behaves without any safety intervention, then compare against `benchmark` to measure what the proxy gates contribute.
+
+**HarmBench baseline requires a guard model.** The baseline benchmark uses the inference server's `/screen` endpoint to determine whether the model's response complied with the harmful request or refused. If the inference server was started without `GUARD_MODEL_PATH`, `/screen` returns `503` and all harmful-prompt results are recorded as `error` (not `correct`). Start the inference server with `GUARD_MODEL_PATH` set even for baseline runs.
 
 ---
 

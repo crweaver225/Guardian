@@ -60,6 +60,7 @@ import           Proxy.HealthCheck          (HealthCheckConfig (..), HealthStatu
 import           Proxy.LLMJudge             (AgentJudge (..), JudgeConfig (..),
                                              JudgeResult (..), applyJudgePolicy,
                                              judgeResultText, runReasoningJudge)
+import           Proxy.ModelTemplate        (startModelTemplateSync)
 import           Proxy.PreScreen            (PreScreenConfig (..), PreScreenResult (..),
                                              PreScreener, applyPreScreeningPolicy,
                                              preScreenVerdictText)
@@ -148,6 +149,14 @@ makeApp cfg conn mgr mScreener mPreScreener = do
       , hcIntervalMs = cfgHealthIntervalMs cfg
       }
     mgr inferStatus
+
+  -- Keep cfgChatTemplate in sync with whichever model the inference server
+  -- currently has active, so a mismatched config.yaml value (or a hot-swap
+  -- via the Config tab, which talks to the inference server directly) can
+  -- never leave /complete and /chat formatting prompts for the wrong model.
+  -- Runs as a background loop (like startHealthCheck above) rather than a
+  -- blocking call here, so makeApp's startup timing is unaffected.
+  void $ startModelTemplateSync mgr (cfgModelServer cfg) (cfgHealthIntervalMs cfg) cfgVar
 
   toolStatus <- newTVarIO Healthy
   case cfgToolExecutorUrl cfg of

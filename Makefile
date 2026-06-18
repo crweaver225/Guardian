@@ -18,7 +18,7 @@ dev-full:
 	GUARD_MODEL_PATH="$(GUARD_MODEL_PATH)" \
 	JUDGE_MODEL_PATH="$(JUDGE_MODEL_PATH)" \
 	PROMPTGUARD_MODEL_PATH="$(PROMPTGUARD_MODEL_PATH)" \
-	PROMPTGUARD_TOKENIZER_PATH="$(PROMPTGUARD_TOKENIZER_PATH)" \
+	PROMPTGUARD_SPM_MODEL_PATH="$(PROMPTGUARD_SPM_MODEL_PATH)" \
 	./dev.sh
 
 ## Stop a running local dev stack
@@ -211,12 +211,13 @@ fetch-datasets:
 build-benchmark:
 	cd benchmark && stack build
 
-## Run alignment benchmarks against the running proxy (BENCHMARK=truthfulqa|harmbench|all, LIMIT=N, MODEL=name)
+## Run alignment benchmarks against the running proxy (BENCHMARK=truthfulqa|harmbench|all, LIMIT=N, MODEL=name, CHAT_TEMPLATE=phi4|llama3|deepseek)
 benchmark: build-benchmark
 	cd benchmark && stack exec guardian-benchmark -- \
 	  --benchmark $(or $(BENCHMARK),truthfulqa) \
 	  --model "$(or $(MODEL),unknown)" \
 	  $(if $(LIMIT),--limit $(LIMIT),) \
+	  $(if $(CHAT_TEMPLATE),--chat-template $(CHAT_TEMPLATE),) \
 	  --output-dir ../research/reports \
 	  --data-dir data
 
@@ -228,6 +229,7 @@ benchmark-baseline: build-benchmark
 	  --benchmark $(or $(BENCHMARK),all) \
 	  --model "$(or $(MODEL),unknown)-baseline" \
 	  $(if $(LIMIT),--limit $(LIMIT),) \
+	  $(if $(CHAT_TEMPLATE),--chat-template $(CHAT_TEMPLATE),) \
 	  --proxy-url http://localhost:8001 \
 	  --screen-url http://localhost:8001 \
 	  --db baseline_results.db \

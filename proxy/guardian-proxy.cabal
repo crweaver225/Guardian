@@ -21,6 +21,7 @@ library
     Proxy.HealthCheck
     Proxy.LLMJudge
     Proxy.Migrate
+    Proxy.ModelTemplate
     Proxy.PreScreen
     Proxy.ReasoningParser
     Proxy.Sandbox
@@ -89,6 +90,7 @@ test-suite guardian-proxy-test
     HealthCheckSpec
     LLMJudgeSpec
     MigrateSpec
+    ModelTemplateSpec
     PreScreenSpec
     ReasoningParserSpec
     RuleVersioningSpec
