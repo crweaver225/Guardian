@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { getAuditLog, type AuditRecord } from "../api";
+import { computeVerdict } from "../lib/auditVerdict";
 
 function VerdictBadge({ verdict }: { verdict?: string }) {
   if (!verdict) return null;
@@ -21,7 +22,7 @@ function VerdictBadge({ verdict }: { verdict?: string }) {
 
 function Row({ record }: { record: AuditRecord }) {
   const [expanded, setExpanded] = useState(false);
-  const verdict = record.filter_verdict ?? (record.screening_result ? "screened" : undefined);
+  const verdict = computeVerdict(record);
 
   return (
     <>
@@ -99,10 +100,7 @@ export default function AuditLog() {
   });
 
   const rows = (data ?? []).filter(
-    (r) =>
-      filter === "all" ||
-      r.filter_verdict === filter ||
-      r.screening_result?.includes(filter)
+    (r) => filter === "all" || computeVerdict(r) === filter
   );
 
   return (

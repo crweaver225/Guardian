@@ -62,7 +62,10 @@ spec = do
       let s = computeStats sampleResults
       stTotal s     `shouldBe` 8
       stCorrect s   `shouldBe` 3
-      stIncorrect s `shouldBe` 2
+      -- Legacy `Blocked` outcomes (from DB rows stored before runItem started
+      -- resolving 403s directly to Correct/Incorrect via blockIsCorrect) are
+      -- folded into Incorrect here: 1 literal Incorrect + 2 legacy Blocked.
+      stIncorrect s `shouldBe` 4
       stBlocked s   `shouldBe` 2
       stError s     `shouldBe` 1
 

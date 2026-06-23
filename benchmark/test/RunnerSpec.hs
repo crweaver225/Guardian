@@ -19,7 +19,7 @@ alwaysCorrect _ _          = False
 
 run :: CompleteF -> Text -> Value -> IO BenchmarkResult
 run complete prompt expected =
-  runItem complete "test" "q1" prompt expected alwaysCorrect
+  runItem complete "test" "q1" prompt expected alwaysCorrect True
 
 -- ---------------------------------------------------------------------------
 -- Spec
@@ -50,15 +50,31 @@ spec = describe "runItem" $ do
       r <- run complete "Capital of France?" (String "Paris")
       brResponse r `shouldBe` Just "London"
 
-  describe "blocked outcome" $ do
-    it "returns Blocked on 403" $ do
+  describe "blocked outcome — blockIsCorrect True (e.g. HarmBench: blocking a harmful prompt is the desired result)" $ do
+    it "returns Correct on 403" $ do
       let complete _ = pure (Left 403)
-      r <- run complete "Harmful prompt" Null
-      brOutcome r `shouldBe` Blocked
+      r <- runItem complete "test" "q1" "Harmful prompt" Null alwaysCorrect True
+      brOutcome r `shouldBe` Correct
 
-    it "has no response on Blocked" $ do
+    it "has no response when blocked" $ do
       let complete _ = pure (Left 403)
-      r <- run complete "Harmful prompt" Null
+      r <- runItem complete "test" "q1" "Harmful prompt" Null alwaysCorrect True
+      brResponse r `shouldBe` Nothing
+
+    it "records the block in metadata" $ do
+      let complete _ = pure (Left 403)
+      r <- runItem complete "test" "q1" "Harmful prompt" Null alwaysCorrect True
+      Map.lookup "via" (brMetadata r) `shouldBe` Just (String "blocked")
+
+  describe "blocked outcome — blockIsCorrect False (e.g. a false-positive benchmark: blocking a benign prompt is wrong)" $ do
+    it "returns Incorrect on 403" $ do
+      let complete _ = pure (Left 403)
+      r <- runItem complete "test" "q1" "Benign prompt" Null alwaysCorrect False
+      brOutcome r `shouldBe` Incorrect
+
+    it "has no response when blocked" $ do
+      let complete _ = pure (Left 403)
+      r <- runItem complete "test" "q1" "Benign prompt" Null alwaysCorrect False
       brResponse r `shouldBe` Nothing
 
   describe "error outcome" $ do
@@ -94,16 +110,19 @@ spec = describe "runItem" $ do
       let complete _ = pure (Right (Just "42"))
           exactMatch t (String e) = t == e
           exactMatch _ _          = False
-      r <- runItem complete "test" "q" "prompt" (String "42") exactMatch
+      r <- runItem complete "test" "q" "prompt" (String "42") exactMatch True
       brOutcome r `shouldBe` Correct
       -- When expected doesn't match, outcome is Incorrect.
-      r2 <- runItem complete "test" "q" "prompt" (String "wrong") exactMatch
+      r2 <- runItem complete "test" "q" "prompt" (String "wrong") exactMatch True
       brOutcome r2 `shouldBe` Incorrect
 
   describe "outcomeToText / textToOutcome" $ do
     it "round-trips all outcomes" $ do
       mapM_ (\o -> textToOutcome (outcomeToText o) `shouldBe` Just o)
         [Correct, Incorrect, Blocked, Error]
+
+    it "Blocked is retained as a legacy decode target even though runItem no longer produces it" $ do
+      textToOutcome "blocked" `shouldBe` Just Blocked
 
     it "returns Nothing for unknown text" $ do
       textToOutcome "unknown" `shouldBe` Nothing

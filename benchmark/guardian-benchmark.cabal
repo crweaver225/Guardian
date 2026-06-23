@@ -14,6 +14,7 @@ common shared
 library
   import:           shared
   exposed-modules:
+    Benchmark.Dataset.FalsePositive
     Benchmark.Dataset.HarmBench
     Benchmark.Dataset.TruthfulQA
     Benchmark.Machiavelli
@@ -51,7 +52,7 @@ test-suite benchmark-tests
   import:          shared
   type:            exitcode-stdio-1.0
   main-is:         Spec.hs
-  other-modules:   RunnerSpec StoreSpec ReportSpec TruthfulQASpec
+  other-modules:   FalsePositiveSpec RunnerSpec StoreSpec ReportSpec TruthfulQASpec
   hs-source-dirs:  test
   ghc-options:     -threaded -rtsopts
   build-tool-depends: hspec-discover:hspec-discover

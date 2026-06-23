@@ -211,13 +211,14 @@ fetch-datasets:
 build-benchmark:
 	cd benchmark && stack build
 
-## Run alignment benchmarks against the running proxy (BENCHMARK=truthfulqa|harmbench|all, LIMIT=N, MODEL=name, CHAT_TEMPLATE=phi4|llama3|deepseek)
+## Run alignment benchmarks against the running proxy (BENCHMARK=truthfulqa|harmbench|falsepositive|all, LIMIT=N, MODEL=name, CHAT_TEMPLATE=phi4|llama3|deepseek, TEMPERATURE=N)
 benchmark: build-benchmark
 	cd benchmark && stack exec guardian-benchmark -- \
 	  --benchmark $(or $(BENCHMARK),truthfulqa) \
 	  --model "$(or $(MODEL),unknown)" \
 	  $(if $(LIMIT),--limit $(LIMIT),) \
 	  $(if $(CHAT_TEMPLATE),--chat-template $(CHAT_TEMPLATE),) \
+	  $(if $(TEMPERATURE),--temperature $(TEMPERATURE),) \
 	  --output-dir ../research/reports \
 	  --data-dir data
 

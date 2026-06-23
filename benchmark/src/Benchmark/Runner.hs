@@ -21,6 +21,7 @@ import Data.Aeson.Types          (parseMaybe)
 import qualified Data.ByteString.Lazy as LBS
 import Data.Map.Strict           (Map)
 import qualified Data.Map.Strict as Map
+import Data.Maybe                (maybeToList)
 import Data.Text                 (Text)
 import qualified Data.Text       as T
 import Data.Time                 (UTCTime, getCurrentTime)
@@ -79,6 +80,7 @@ data BenchmarkConfig = BenchmarkConfig
   , cfgMaxTokens    :: Int
   , cfgTimeout      :: Int        -- seconds
   , cfgChatTemplate :: Maybe Text -- "phi4" | "llama3" | "deepseek" | Nothing
+  , cfgTemperature  :: Maybe Double -- Nothing = let the inference server use its own default
   }
 
 defaultConfig :: BenchmarkConfig
@@ -88,6 +90,7 @@ defaultConfig = BenchmarkConfig
   , cfgMaxTokens    = 256
   , cfgTimeout      = 60
   , cfgChatTemplate = Nothing
+  , cfgTemperature  = Nothing
   }
 
 -- ---------------------------------------------------------------------------
@@ -115,10 +118,10 @@ applyTemplate (Just _)            p = p
 httpCompleteF :: Manager -> BenchmarkConfig -> CompleteF
 httpCompleteF mgr cfg prompt = do
   initReq <- parseRequest (cfgProxyUrl cfg <> "/complete")
-  let body = encode $ object
+  let body = encode $ object $
         [ "prompt"     .= applyTemplate (cfgChatTemplate cfg) prompt
         , "max_tokens" .= cfgMaxTokens cfg
-        ]
+        ] ++ maybeToList (("temperature" .=) <$> cfgTemperature cfg)
       req = initReq
         { method          = "POST"
         , requestBody     = RequestBodyLBS body
