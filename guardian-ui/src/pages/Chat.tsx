@@ -1,6 +1,10 @@
 import { useEffect, useRef, useState } from "react";
-import { isAxiosError } from "axios";
-import { sendChatTurn, type ChatTurnMessage } from "../api";
+import {
+  streamChatTurn,
+  type ChatStreamError,
+  type ChatStreamToken,
+  type ChatTurnMessage,
+} from "../api";
 import {
   appendMessage,
   createConversation,
@@ -38,8 +42,31 @@ function describeBlock(status: number | undefined, data: unknown): string {
 
 function toApiMessages(messages: StoredChatMessage[]): ChatTurnMessage[] {
   return messages
-    .filter((m) => !m.blocked && !m.excludeFromContext)
+    .filter((m, i) => {
+      if (m.blocked || m.excludeFromContext) return false;
+      // Structural fallback for the same exclusion, independent of the
+      // excludeFromContext flag: a user message immediately followed by a
+      // blocked notice is the one that triggered it. This matters because
+      // conversations persisted in localStorage before excludeFromContext
+      // existed never got the flag backfilled — without this check, those
+      // older threads would resend their original blocked message as
+      // context forever and re-trigger the same gate on every later turn,
+      // regardless of what the new message actually says.
+      if (messages[i + 1]?.blocked) return false;
+      return true;
+    })
     .map((m) => ({ role: m.role, content: m.content }));
+}
+
+function ThinkingSection({ trace, open }: { trace: string; open?: boolean }) {
+  return (
+    <details className="mb-2 text-xs text-gray-400" open={open}>
+      <summary className="cursor-pointer text-gray-400 hover:text-gray-200">
+        Thinking
+      </summary>
+      <pre className="mt-1 whitespace-pre-wrap break-words text-gray-400">{trace}</pre>
+    </details>
+  );
 }
 
 function MessageBubble({ message }: { message: StoredChatMessage }) {
@@ -63,17 +90,24 @@ function MessageBubble({ message }: { message: StoredChatMessage }) {
             : "bg-gray-800 text-gray-100 border border-gray-700"
         }`}
       >
-        {message.reasoningTrace && (
-          <details className="mb-2 text-xs text-gray-400">
-            <summary className="cursor-pointer text-gray-400 hover:text-gray-200">
-              Thinking
-            </summary>
-            <pre className="mt-1 whitespace-pre-wrap break-words text-gray-400">
-              {message.reasoningTrace}
-            </pre>
-          </details>
-        )}
+        {message.reasoningTrace && <ThinkingSection trace={message.reasoningTrace} />}
         {message.content}
+      </div>
+    </div>
+  );
+}
+
+// In-progress assistant reply, rendered token-by-token while a /chat/stream
+// response is still arriving. The "Thinking" section is open by default
+// while only reasoning tokens have arrived, and reverts to closed (matching
+// the persisted MessageBubble) once answer tokens start streaming in.
+function StreamingBubble({ draft }: { draft: { reasoning: string; answer: string } }) {
+  const showPlaceholder = !draft.reasoning && !draft.answer;
+  return (
+    <div className="flex justify-start">
+      <div className="max-w-2xl rounded-lg px-4 py-2 text-sm whitespace-pre-wrap break-words bg-gray-800 text-gray-100 border border-gray-700">
+        {draft.reasoning && <ThinkingSection trace={draft.reasoning} open={!draft.answer} />}
+        {showPlaceholder ? <span className="text-gray-500">…</span> : draft.answer}
       </div>
     </div>
   );
@@ -86,10 +120,31 @@ export default function Chat() {
   const [reasoning, setReasoning] = useState(false);
   const [sending, setSending] = useState(false);
   const [bannerError, setBannerError] = useState<string | null>(null);
+  const [streamDraft, setStreamDraft] = useState<{ reasoning: string; answer: string } | null>(
+    null
+  );
   const bottomRef = useRef<HTMLDivElement>(null);
+
+  // Mirrors `activeId` for use inside the streamChatTurn token callback,
+  // which closes over the conversation it was sent for (`targetId`) but
+  // needs the *live* active conversation to decide whether to update the
+  // shared `streamDraft`/`sending` UI state — switching away mid-stream
+  // must not let a stale callback paint into the conversation now in view.
+  const activeIdRef = useRef<string | null>(null);
+  activeIdRef.current = activeId;
 
   function refreshConversations() {
     setConversations(listConversations());
+  }
+
+  // Switching conversations while a stream is in flight leaves the
+  // background fetch running (it still persists into localStorage when it
+  // completes, gated by activeIdRef inside handleSend), but the shared
+  // sending/streamDraft UI state belongs to whichever conversation is about
+  // to become active, not the one being left.
+  function resetSendingUi() {
+    setSending(false);
+    setStreamDraft(null);
   }
 
   useEffect(() => {
@@ -106,11 +161,12 @@ export default function Chat() {
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [conversations, activeId]);
+  }, [conversations, activeId, streamDraft]);
 
   const activeConversation = conversations.find((c) => c.id === activeId);
 
   function handleNewChat() {
+    resetSendingUi();
     const conversation = createConversation();
     refreshConversations();
     setActiveId(conversation.id);
@@ -119,6 +175,7 @@ export default function Chat() {
   }
 
   function handleSelect(id: string) {
+    resetSendingUi();
     setActiveId(id);
     setActiveConversationId(id);
     setBannerError(null);
@@ -130,6 +187,7 @@ export default function Chat() {
     const remaining = listConversations();
     setConversations(remaining);
     if (activeId === id) {
+      resetSendingUi();
       const next = remaining[0] ?? createConversation();
       setActiveId(next.id);
       setActiveConversationId(next.id);
@@ -147,6 +205,7 @@ export default function Chat() {
     setInput("");
     setBannerError(null);
     setSending(true);
+    setStreamDraft({ reasoning: "", answer: "" });
 
     const isFirstTurn = !before.sessionId;
     const userMessage: StoredChatMessage = { role: "user", content };
@@ -157,49 +216,91 @@ export default function Chat() {
       ? toApiMessages(afterUserAppend?.messages ?? [userMessage])
       : [{ role: "user" as const, content }];
 
+    // Captured once: the conversation this turn belongs to, regardless of
+    // what the user navigates to while the response is still streaming in.
+    const targetId = activeId;
+    let reasoningBuf = "";
+    let answerBuf = "";
+    let sawAnswerToken = false;
+    let finalSessionId: string | null = null;
+    let truncationNotice = "";
+
     try {
-      const resp = await sendChatTurn({
-        messages: requestMessages,
-        include_reasoning: reasoning || undefined,
-        session_id: before.sessionId ?? undefined,
-        // The inference server defaults to 256 tokens when unset, which a
-        // reasoning model's <think> trace alone can blow through, leaving
-        // the response truncated with no closing tag (see
-        // Proxy.ReasoningParser — an unclosed trace falls back to treating
-        // the whole raw blob as the answer).
-        max_tokens: reasoning ? 2048 : 1024,
-      });
-      appendMessage(activeId, {
-        role: "assistant",
-        content: resp.message.content,
-        reasoningTrace: resp.reasoning_trace,
-      });
-      setSessionId(activeId, resp.session_id ?? null);
-    } catch (err) {
-      if (isAxiosError(err)) {
-        const status = err.response?.status;
-        if (status === 501) {
-          setBannerError(
-            "No chat_template configured — set one in the Config tab before chatting."
-          );
-        } else {
-          // A gate block never establishes a session, so without a real
-          // session_id the next turn would resend the full local history —
-          // including this message — and get blocked again forever. Only
-          // exclude on an actual gate block (403); a transient 503/network
-          // failure isn't content-based and the message should still be
-          // sent as context once a retry succeeds.
-          if (status === 403) {
-            excludeLastMessageFromContext(activeId);
+      await streamChatTurn(
+        {
+          messages: requestMessages,
+          include_reasoning: reasoning || undefined,
+          session_id: before.sessionId ?? undefined,
+          // The inference server defaults to 256 tokens when unset, which a
+          // reasoning model's <think> trace alone can blow through, leaving
+          // the response truncated with no closing tag (see
+          // Proxy.ReasoningParser — an unclosed trace falls back to treating
+          // the whole raw blob as the answer).
+          max_tokens: reasoning ? 2048 : 1024,
+        },
+        (tok: ChatStreamToken) => {
+          if (tok.section === "reasoning") {
+            reasoningBuf += tok.token;
+          } else {
+            answerBuf += tok.token;
+            if (tok.token) sawAnswerToken = true;
           }
-          appendMessage(activeId, {
-            role: "system",
-            content: describeBlock(status, err.response?.data),
-            blocked: true,
-          });
+          if (tok.done) {
+            finalSessionId = tok.session_id ?? null;
+            if (tok.error) {
+              truncationNotice = `\n\n[Response truncated — blocked by ${tok.error.replace(
+                /_/g,
+                " "
+              )}]`;
+            }
+          } else if (activeIdRef.current === targetId) {
+            setStreamDraft({ reasoning: reasoningBuf, answer: answerBuf });
+          }
         }
+      );
+
+      // Non-reasoning-model fallback: every token came back tagged
+      // "reasoning" (or untagged) and none as "answer" — treat the whole
+      // buffer as the answer, matching parseReasoning's non-streaming
+      // behaviour when no </think> tag is ever seen.
+      let finalAnswer = answerBuf;
+      let finalReasoning: string | undefined = reasoningBuf || undefined;
+      if (!sawAnswerToken && reasoningBuf) {
+        finalAnswer = reasoningBuf;
+        finalReasoning = undefined;
+      }
+      finalAnswer += truncationNotice;
+
+      appendMessage(targetId, {
+        role: "assistant",
+        content: finalAnswer,
+        reasoningTrace: finalReasoning,
+      });
+      setSessionId(targetId, finalSessionId);
+    } catch (err) {
+      const streamErr = err as ChatStreamError;
+      const status = streamErr.status;
+      if (status === 501) {
+        setBannerError(
+          "No chat_template configured — set one in the Config tab before chatting."
+        );
+      } else if (status !== undefined) {
+        // A gate block never establishes a session, so without a real
+        // session_id the next turn would resend the full local history —
+        // including this message — and get blocked again forever. Only
+        // exclude on an actual gate block (403); a transient 503/network
+        // failure isn't content-based and the message should still be
+        // sent as context once a retry succeeds.
+        if (status === 403) {
+          excludeLastMessageFromContext(targetId);
+        }
+        appendMessage(targetId, {
+          role: "system",
+          content: describeBlock(status, streamErr.data),
+          blocked: true,
+        });
       } else {
-        appendMessage(activeId, {
+        appendMessage(targetId, {
           role: "system",
           content: "Network error — could not reach the proxy.",
           blocked: true,
@@ -207,7 +308,10 @@ export default function Chat() {
       }
     } finally {
       refreshConversations();
-      setSending(false);
+      if (activeIdRef.current === targetId) {
+        setStreamDraft(null);
+        setSending(false);
+      }
     }
   }
 
@@ -282,13 +386,7 @@ export default function Chat() {
           {activeConversation?.messages.map((m, i) => (
             <MessageBubble key={i} message={m} />
           ))}
-          {sending && (
-            <div className="flex justify-start">
-              <div className="bg-gray-800 border border-gray-700 rounded-lg px-4 py-2 text-sm text-gray-500">
-                …
-              </div>
-            </div>
-          )}
+          {streamDraft && <StreamingBubble draft={streamDraft} />}
           <div ref={bottomRef} />
         </div>
 

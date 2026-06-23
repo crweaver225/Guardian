@@ -1394,17 +1394,27 @@ Mirrors `POST /complete/stream`'s NDJSON framing (`StreamPost NewlineFraming JSO
 - `ServerSpec.hs` additions — `/chat/stream` happy path produces the same final message as non-streaming `/chat` for an identical conversation; mid-stream CodeGuard block appends the error token at the same point Phase 9 already tests for `/complete/stream`; session persisted after stream completes
 - `Chat.test.tsx` additions — incremental token rendering; truncation notice on a mid-stream block; reasoning tokens route to the collapsible section
 
+**What was built:**
+- `proxy/src/Proxy/Server.hs` — `resolveChatTurn` extracted from `handleChat` (shared template/validation/session-resolution logic) so `/chat` and `/chat/stream` don't duplicate it; new `handleChatStream` mirrors `handleCompleteStream`'s pre-screen → filter → open-stream → `drainStreamWithGates` → `finally` structure, but gates on `gatePrompt`/`ctModelReq` from `resolveChatTurn` and only calls `upsertConversation` when the stream finishes without a gate firing (mirroring `/chat`'s behavior, where a blocked turn never reaches its persistence step)
+- `StreamToken` gained `tokenSection` (`"reasoning" | "answer"`) and `tokenSessionId`, both optional and omitted from JSON when absent — `/complete/stream` output is byte-for-byte unchanged
+- `StreamState` gained `ssReasoningOn` / `ssThinkClosed` / `ssThinkPending`; new `emitReasoningRouted` holds back up to 7 characters (`length "</think>" - 1`) so a closing tag split across two NDJSON lines is still detected, then tags chunks `reasoning` or `answer` for client-side routing — a no-op passthrough when reasoning wasn't requested, so `/complete/stream` is unaffected
+- Known, accepted limitation: if `include_reasoning: true` is requested but the model never emits `</think>`, content streams live tagged `reasoning` with no way to retroactively re-tag already-sent tokens; the client folds the buffered text into the answer instead once the stream ends with no `answer`-tagged token ever received (mirrors `parseReasoning`'s non-streaming fallback, applied client-side)
+- `guardian-ui/src/api.ts` — new `streamChatTurn` (fetch + manual NDJSON line-splitting; `sendChatTurn`/`/chat` untouched for any other callers)
+- `guardian-ui/src/pages/Chat.tsx` — `handleSend` now streams via `streamChatTurn`; new `StreamingBubble`/`ThinkingSection` render tokens incrementally, with the Thinking section open while only reasoning tokens have arrived; an `activeIdRef` guards the shared `streamDraft`/`sending` UI state so switching conversations mid-stream doesn't paint a stale draft into the wrong thread (the background fetch still persists into the originally-targeted conversation when it completes)
+- New `proxy/test/ChatStreamSpec.hs` (11 tests) — validation passthrough, happy path + session continuation, mid-stream CodeGuard block, and a reasoning-split test with the closing tag deliberately divided across two NDJSON lines
+- `Chat.test.tsx` rewritten to mock `streamChatTurn` instead of `sendChatTurn`, plus new cases for incremental rendering, mid-stream truncation notices, and reasoning/answer section routing (10 tests)
+
 **Deliverables:**
-- [ ] `POST /chat/stream` endpoint reusing `drainStreamWithGates`
-- [ ] `StreamToken` extended (if needed) to tag tokens as reasoning vs. answer for client-side routing
-- [ ] `Chat.tsx` switched to incremental NDJSON rendering
-- [ ] Test suite additions on both sides
+- [x] `POST /chat/stream` endpoint reusing `drainStreamWithGates`
+- [x] `StreamToken` extended (if needed) to tag tokens as reasoning vs. answer for client-side routing
+- [x] `Chat.tsx` switched to incremental NDJSON rendering
+- [x] Test suite additions on both sides
 
 **Acceptance criteria:**
-1. Tokens appear incrementally in the UI as the model generates, not all at once
-2. A response that CodeGuard would block mid-stream truncates with a visible notice, matching `/complete/stream`'s existing behavior
-3. The reasoning trace streams into the "Thinking" section separately from the final answer
-4. Conversation history and `session_id` continuation work identically to the non-streaming Part 1 path
+1. Tokens appear incrementally in the UI as the model generates, not all at once ✅
+2. A response that CodeGuard would block mid-stream truncates with a visible notice, matching `/complete/stream`'s existing behavior ✅
+3. The reasoning trace streams into the "Thinking" section separately from the final answer ✅
+4. Conversation history and `session_id` continuation work identically to the non-streaming Part 1 path ✅
 
 ---
 

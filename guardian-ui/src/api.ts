@@ -164,6 +164,63 @@ export interface ApiErrorBody {
 export const sendChatTurn = (req: ChatTurnRequest) =>
   api.post<ChatTurnResponse>("/chat", req).then((r) => r.data);
 
+export interface ChatStreamToken {
+  token: string;
+  done: boolean;
+  error?: string;
+  section?: "reasoning" | "answer";
+  session_id?: string;
+}
+
+export interface ChatStreamError extends Error {
+  status?: number;
+  data?: unknown;
+}
+
+// Streaming counterpart to sendChatTurn, talking to POST /chat/stream.
+// axios doesn't expose response bodies as a readable stream in the browser,
+// so this uses fetch directly and parses the NDJSON frames as they arrive.
+export async function streamChatTurn(
+  req: ChatTurnRequest,
+  onToken: (tok: ChatStreamToken) => void,
+  signal?: AbortSignal
+): Promise<void> {
+  const res = await fetch(`${API_URL}/chat/stream`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...getHeaders() } as Record<string, string>,
+    body: JSON.stringify(req),
+    signal,
+  });
+
+  if (!res.ok) {
+    let data: unknown;
+    try {
+      data = await res.json();
+    } catch {
+      data = undefined;
+    }
+    const err = new Error(`chat stream failed with status ${res.status}`) as ChatStreamError;
+    err.status = res.status;
+    err.data = data;
+    throw err;
+  }
+
+  const reader = res.body!.getReader();
+  const decoder = new TextDecoder();
+  let buf = "";
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += decoder.decode(value, { stream: true });
+    let idx: number;
+    while ((idx = buf.indexOf("\n")) >= 0) {
+      const line = buf.slice(0, idx);
+      buf = buf.slice(idx + 1);
+      if (line.trim()) onToken(JSON.parse(line) as ChatStreamToken);
+    }
+  }
+}
+
 // ---------- auth ----------
 
 export const login = (apiKey: string) => {

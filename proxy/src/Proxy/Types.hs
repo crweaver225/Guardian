@@ -118,20 +118,25 @@ screeningResultText sr
 
 -- | One frame of a streaming completion response (NDJSON).
 data StreamToken = StreamToken
-  { tokenContent :: Text
-  , tokenDone    :: Bool
-  , tokenError   :: Maybe Text   -- set when a safety gate terminates the stream mid-flight
+  { tokenContent   :: Text
+  , tokenDone      :: Bool
+  , tokenError     :: Maybe Text   -- set when a safety gate terminates the stream mid-flight
+  , tokenSection   :: Maybe Text   -- "reasoning" | "answer"; set on /chat/stream when reasoning requested
+  , tokenSessionId :: Maybe Text   -- set on the terminal token of /chat/stream only
   } deriving (Show, Eq, Generic)
 
 instance FromJSON StreamToken where
   parseJSON = withObject "StreamToken" $ \o ->
     StreamToken <$> o .: "token" <*> o .: "done" <*> o .:? "error"
+                <*> o .:? "section" <*> o .:? "session_id"
 
 instance ToJSON StreamToken where
   toJSON st = object $
     [ "token" .= tokenContent st
     , "done"  .= tokenDone st
-    ] <> maybe [] (\e -> ["error" .= e]) (tokenError st)
+    ] <> maybe [] (\e -> ["error"      .= e]) (tokenError st)
+      <> maybe [] (\s -> ["section"    .= s]) (tokenSection st)
+      <> maybe [] (\s -> ["session_id" .= s]) (tokenSessionId st)
 
 -- | Caller identity — "anonymous" for unauthenticated requests.
 type UserId = Text

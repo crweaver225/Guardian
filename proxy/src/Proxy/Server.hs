@@ -122,6 +122,7 @@ type ProxyAPI
   :<|> "complete" :> "stream"    :> UidHdr :> ReqBody '[JSON] ModelRequest :> StreamPost NewlineFraming JSON (SourceT IO StreamToken)
   :<|> "reason"                  :> UidHdr :> ReqBody '[JSON] ModelRequest :> Post '[JSON] ModelResponse
   :<|> "chat"                    :> UidHdr :> ReqBody '[JSON] ChatRequest  :> Post '[JSON] ChatResponse
+  :<|> "chat" :> "stream"        :> UidHdr :> ReqBody '[JSON] ChatRequest  :> StreamPost NewlineFraming JSON (SourceT IO StreamToken)
   :<|> "agent"                   :> UidHdr :> ReqBody '[JSON] AgentRequest :> Post '[JSON] AgentResponse
   :<|> "health"                  :> Get  '[JSON] Text
   :<|> "audit"                   :> QueryParam "limit" Int :> Get '[JSON] [AuditRecord]
@@ -193,6 +194,7 @@ proxyServer cfgPath cfgVar conn mgr mScreener mPreScreener inferStatus toolStatu
   :<|> handleCompleteStream cfgVar conn mgr mScreener mPreScreener inferStatus
   :<|> handleReason         cfgVar conn mgr mScreener mPreScreener inferStatus
   :<|> handleChat           cfgVar conn mgr mScreener mPreScreener inferStatus convStore
+  :<|> handleChatStream     cfgVar conn mgr mScreener mPreScreener inferStatus convStore
   :<|> handleAgent          cfgVar conn mgr                        inferStatus toolStatus
   :<|> handleHealth
   :<|> handleAudit conn
@@ -422,9 +424,9 @@ handleCompleteStream cfgVar conn mgr mScreener mPreScreener inferStatus mUid req
                   throwError err503 { errBody = "Model server unreachable" }
                 Right resp -> do
                   chan     <- liftIO newChan
-                  stateRef <- liftIO $ newIORef initStreamState
+                  stateRef <- liftIO $ newIORef (initStreamState False)
                   liftIO $ void $ forkIO $
-                    drainStreamWithGates stateRef chan (responseBody resp) cfg mScreener (prompt req)
+                    drainStreamWithGates stateRef chan (responseBody resp) cfg mScreener (prompt req) Nothing
                     `finally` do
                       writeChan chan Nothing
                       responseClose resp
@@ -461,6 +463,82 @@ handleReason cfgVar conn mgr mScreener mPreScreener inferStatus mUid req = do
           runCompletePipeline cfg conn mgr mScreener mPreScreener
             entryId startTime req' (prompt req) Nothing mUid
 
+-- | The result of resolving a /chat or /chat/stream request against config
+-- and the conversation store: the formatted model request, the text gates
+-- should evaluate, and bookkeeping needed to persist the turn afterwards.
+data ChatTurn = ChatTurn
+  { ctSessionId  :: Text
+  , ctFullMsgs   :: [ChatMessage]
+  , ctModelReq   :: ModelRequest
+  , ctGatePrompt :: Text
+  , ctReasoning  :: Bool
+  }
+
+-- | Shared turn-resolution logic for /chat and /chat/stream: validates the
+-- request, resolves the session/history, applies the chat template, and
+-- builds the gate prompt (new messages only — history is trusted and
+-- skipped, see the note on @gatePrompt@ below).
+resolveChatTurn :: Config -> ConversationStore -> ChatRequest -> Handler ChatTurn
+resolveChatTurn cfg convStore chatReq = do
+  let effectiveTmpl = case chatTemplateOverride chatReq of
+                        Just t  -> Just t
+                        Nothing -> cfgChatTemplate cfg
+  tmpl <- case effectiveTmpl of
+    Nothing -> throwError err501
+      { errBody = "chat_template not set — provide it in the request body or config.yaml" }
+    Just t -> pure t
+  let newMsgs = chatMessages chatReq
+  -- Validate: client must supply at least one message ending with role:user
+  when (null newMsgs) $
+    throwError err400 { errBody = encode $ object
+      [ "reason" .= ("messages list must not be empty" :: Text) ] }
+  case chatRole (last newMsgs) of
+    RoleUser -> pure ()
+    _ -> throwError err422 { errBody = encode $ object
+      [ "reason" .= ("last message must have role: user" :: Text) ] }
+  -- Resolve session ID and full conversation history.
+  -- Hit  → stored history + new messages from client.
+  -- Miss → treat client messages as the full history (graceful fallback).
+  (effectiveSid, fullMsgs) <- liftIO $ case chatSessionId chatReq of
+    Nothing  -> do
+      newSid <- toText <$> nextRandom
+      pure (newSid, newMsgs)
+    Just sid -> do
+      mHistory <- getConversation convStore sid
+      case mHistory of
+        Nothing      -> pure (sid, newMsgs)
+        Just history -> pure (sid, history <> newMsgs)
+  -- Prepend default system prompt (not stored in conversation history)
+  let msgsWithSystem = case cfgDefaultSystemPrompt cfg of
+        Nothing  -> fullMsgs
+        Just sys -> ChatMessage RoleSystem sys : fullMsgs
+  let reasoning       = chatIncludeReason chatReq == Just True
+      formattedPrompt = formatMessages tmpl reasoning msgsWithSystem
+      -- Gate every message newly introduced in *this* request, not
+      -- just the last one. `history` (already-vetted on prior turns)
+      -- is trusted and skipped, but a client can legally pack
+      -- several messages into `newMsgs` in one call — gating only
+      -- the last of those would let earlier ones (e.g. a message
+      -- that triggered a block on a previous attempt and is simply
+      -- being resent alongside an innocuous follow-up) reach the
+      -- model ungated.
+      gatePrompt      = T.intercalate "\n" (map chatContent newMsgs)
+      modelReq = ModelRequest
+        { prompt           = formattedPrompt
+        , model            = chatModel chatReq
+        , maxTokens        = chatMaxTokens chatReq
+        , temperature      = chatTemperature chatReq
+        , includeReasoning = chatIncludeReason chatReq
+        , sessionId        = Just effectiveSid
+        }
+  pure ChatTurn
+    { ctSessionId  = effectiveSid
+    , ctFullMsgs   = fullMsgs
+    , ctModelReq   = modelReq
+    , ctGatePrompt = gatePrompt
+    , ctReasoning  = reasoning
+    }
+
 -- | POST /chat — stateful multi-turn chat endpoint.
 --
 -- Turn 1: client sends full messages array (no session_id).
@@ -477,70 +555,114 @@ handleChat cfgVar conn mgr mScreener mPreScreener inferStatus convStore mUid cha
   case status of
     Degraded -> throwError err503 { errBody = "Inference server unavailable" }
     Healthy  -> do
-      let effectiveTmpl = case chatTemplateOverride chatReq of
-                            Just t  -> Just t
-                            Nothing -> cfgChatTemplate cfg
-      case effectiveTmpl of
-        Nothing -> throwError err501
-          { errBody = "chat_template not set — provide it in the request body or config.yaml" }
-        Just tmpl -> do
-          let newMsgs = chatMessages chatReq
-          -- Validate: client must supply at least one message ending with role:user
-          when (null newMsgs) $
-            throwError err400 { errBody = encode $ object
-              [ "reason" .= ("messages list must not be empty" :: Text) ] }
-          case chatRole (last newMsgs) of
-            RoleUser -> pure ()
-            _ -> throwError err422 { errBody = encode $ object
-              [ "reason" .= ("last message must have role: user" :: Text) ] }
-          -- Resolve session ID and full conversation history.
-          -- Hit  → stored history + new messages from client.
-          -- Miss → treat client messages as the full history (graceful fallback).
-          (effectiveSid, fullMsgs) <- liftIO $ case chatSessionId chatReq of
-            Nothing  -> do
-              newSid <- toText <$> nextRandom
-              pure (newSid, newMsgs)
-            Just sid -> do
-              mHistory <- getConversation convStore sid
-              case mHistory of
-                Nothing      -> pure (sid, newMsgs)
-                Just history -> pure (sid, history <> newMsgs)
-          -- Prepend default system prompt (not stored in conversation history)
-          let msgsWithSystem = case cfgDefaultSystemPrompt cfg of
-                Nothing  -> fullMsgs
-                Just sys -> ChatMessage RoleSystem sys : fullMsgs
-          let reasoning       = chatIncludeReason chatReq == Just True
-              formattedPrompt = formatMessages tmpl reasoning msgsWithSystem
-              -- Gate every message newly introduced in *this* request, not
-              -- just the last one. `history` (already-vetted on prior turns)
-              -- is trusted and skipped, but a client can legally pack
-              -- several messages into `newMsgs` in one call — gating only
-              -- the last of those would let earlier ones (e.g. a message
-              -- that triggered a block on a previous attempt and is simply
-              -- being resent alongside an innocuous follow-up) reach the
-              -- model ungated.
-              gatePrompt      = T.intercalate "\n" (map chatContent newMsgs)
-              modelReq = ModelRequest
-                { prompt           = formattedPrompt
-                , model            = chatModel chatReq
-                , maxTokens        = chatMaxTokens chatReq
-                , temperature      = chatTemperature chatReq
-                , includeReasoning = chatIncludeReason chatReq
-                , sessionId        = Just effectiveSid
-                }
-          entryId   <- liftIO nextRandom
-          startTime <- liftIO getCurrentTime
-          resp <- runCompletePipeline cfg conn mgr mScreener mPreScreener
-                    entryId startTime modelReq gatePrompt (Just (length fullMsgs)) mUid
-          -- Persist the updated history so the next turn only needs the new message
-          let assistantMsg   = ChatMessage RoleAssistant (responseText resp)
-              updatedHistory = fullMsgs <> [assistantMsg]
-          liftIO $ upsertConversation convStore effectiveSid updatedHistory
-          pure ChatResponse
-            { chatResponseMessage   = assistantMsg
-            , chatReasoningTrace    = responseReasoning resp
-            , chatResponseSessionId = Just effectiveSid
+      turn      <- resolveChatTurn cfg convStore chatReq
+      entryId   <- liftIO nextRandom
+      startTime <- liftIO getCurrentTime
+      resp <- runCompletePipeline cfg conn mgr mScreener mPreScreener
+                entryId startTime (ctModelReq turn) (ctGatePrompt turn)
+                (Just (length (ctFullMsgs turn))) mUid
+      -- Persist the updated history so the next turn only needs the new message
+      let assistantMsg   = ChatMessage RoleAssistant (responseText resp)
+          updatedHistory = ctFullMsgs turn <> [assistantMsg]
+      liftIO $ upsertConversation convStore (ctSessionId turn) updatedHistory
+      pure ChatResponse
+        { chatResponseMessage   = assistantMsg
+        , chatReasoningTrace    = responseReasoning resp
+        , chatResponseSessionId = Just (ctSessionId turn)
+        }
+
+-- | POST /chat/stream — streaming counterpart to /chat. Reuses
+-- 'resolveChatTurn' for session/template resolution and
+-- 'drainStreamWithGates' (Phase 9) for mid-stream CodeGuard / end-of-stream
+-- LLaMA Guard, so chat turns get the same gate coverage as /complete/stream.
+--
+-- As with /complete/stream, tokens already delivered to the client before a
+-- mid-stream gate fires cannot be recalled — see the Phase 9 notes on
+-- 'drainStreamWithGates'. The reasoning judge (Gate 5a) is likewise logged
+-- only, not enforced, in streaming mode: by the time it runs the stream has
+-- already closed, matching /complete/stream's existing behaviour.
+--
+-- The conversation history is only persisted when the stream completes
+-- without a gate firing — mirroring /chat, where a blocked turn never
+-- reaches 'upsertConversation' because 'runCompletePipeline' throws first.
+handleChatStream
+  :: TVar Config -> Connection -> Manager -> Maybe Screener -> Maybe PreScreener
+  -> TVar HealthStatus -> ConversationStore -> Maybe Text -> ChatRequest
+  -> Handler (SourceT IO StreamToken)
+handleChatStream cfgVar conn mgr mScreener mPreScreener inferStatus convStore mUid chatReq = do
+  cfg    <- liftIO $ readTVarIO cfgVar
+  status <- liftIO $ readTVarIO inferStatus
+  case status of
+    Degraded -> throwError err503 { errBody = "Inference server unavailable" }
+    Healthy  -> do
+      turn      <- resolveChatTurn cfg convStore chatReq
+      entryId   <- liftIO nextRandom
+      startTime <- liftIO getCurrentTime
+      let gatePrompt = ctGatePrompt turn
+          modelReq   = ctModelReq turn
+          sid        = ctSessionId turn
+          fullMsgs   = ctFullMsgs turn
+          mMsgCount  = Just (length fullMsgs)
+
+      mPreScreen <- liftIO $ runPreScreener mPreScreener gatePrompt
+      let preVerdict = case (mPreScreen, cfgPreScreener cfg) of
+            (Just psr, Just psc) -> applyPreScreeningPolicy (pscMode psc) psr
+            _                    -> Pass
+      case preVerdict of
+        Block -> do
+          liftIO $ writeAudit conn entryId startTime gatePrompt modelReq Nothing Nothing Nothing mPreScreen Nothing Nothing Nothing mMsgCount mUid
+          throwError err403
+            { errBody = encode $ object
+                [ "reason"  .= ("prompt_blocked_by_prescreener" :: Text)
+                , "verdict" .= (preScreenVerdictText . psrVerdict <$> mPreScreen)
+                ]
             }
+        _ -> do
+          let filterResult = applyFilters cfg (modelReq { prompt = gatePrompt })
+          case frVerdict filterResult of
+            Block -> do
+              liftIO $ writeAudit conn entryId startTime gatePrompt modelReq Nothing (Just filterResult) Nothing mPreScreen Nothing Nothing Nothing mMsgCount mUid
+              throwError err403
+                { errBody = encode $ object
+                    [ "rule_id"     .= frRuleId filterResult
+                    , "explanation" .= frExplanation filterResult
+                    ]
+                }
+            _ -> do
+              initReq <- liftIO $ parseRequest (cfgModelServer cfg <> "/complete/stream")
+              let httpReq = initReq
+                    { method         = "POST"
+                    , requestBody    = RequestBodyLBS (encode modelReq)
+                    , requestHeaders = [(hContentType, "application/json")]
+                    }
+              result <- liftIO $ try @SomeException (responseOpen httpReq mgr)
+              case result of
+                Left _ -> do
+                  liftIO $ writeAudit conn entryId startTime gatePrompt modelReq Nothing (Just filterResult) Nothing mPreScreen Nothing Nothing Nothing mMsgCount mUid
+                  throwError err503 { errBody = "Model server unreachable" }
+                Right resp -> do
+                  chan     <- liftIO newChan
+                  stateRef <- liftIO $ newIORef (initStreamState (ctReasoning turn))
+                  liftIO $ void $ forkIO $
+                    drainStreamWithGates stateRef chan (responseBody resp) cfg mScreener gatePrompt (Just sid)
+                    `finally` do
+                      writeChan chan Nothing
+                      responseClose resp
+                      st <- readIORef stateRef
+                      let cgr              = fromMaybe (runCodeGuard (ssFullBuf st)) (ssCgResult st)
+                          (mTrace, answer) = parseReasoning (ssFullBuf st)
+                      mJudgeText <- case (mTrace, cfgReasoningJudge cfg) of
+                        (Just trace, Just jc) -> do
+                          jr <- runReasoningJudge mgr
+                                  (fromMaybe (cfgModelServer cfg) (jcModelUrl jc))
+                                  trace answer
+                          pure (Just (judgeResultText (jcMode jc) jr))
+                        _ -> pure Nothing
+                      writeAudit conn entryId startTime gatePrompt modelReq (Just (ssFullBuf st)) (Just filterResult)
+                                 (ssScreenResult st) mPreScreen (Just cgr) mTrace mJudgeText mMsgCount mUid
+                      unless (ssTerminated st) $
+                        upsertConversation convStore sid (fullMsgs <> [ChatMessage RoleAssistant answer])
+                  return (chanSource chan)
 
 handleAgent
   :: TVar Config
@@ -586,10 +708,17 @@ data StreamState = StreamState
   , ssScreenResult :: Maybe ScreeningResult
   , ssCgResult     :: Maybe CodeGuardResult
   , ssTokenCount   :: !Int
+  , ssReasoningOn  :: !Bool  -- ^ whether this turn requested include_reasoning (/chat/stream only)
+  , ssThinkClosed  :: !Bool  -- ^ whether "</think>" has been seen yet in the buffer
+  , ssThinkPending :: !Text  -- ^ held-back tail (<= 7 chars) to detect a tag split across chunks
   }
 
-initStreamState :: StreamState
-initStreamState = StreamState mempty mempty False mempty mempty False Nothing Nothing 0
+-- | @reasoningOn@ enables live "</think>" boundary detection so tokens can be
+-- tagged 'reasoning' vs 'answer' for the client (/chat/stream only). Always
+-- 'False' for /complete/stream, which has no reasoning-trace presentation.
+initStreamState :: Bool -> StreamState
+initStreamState reasoningOn =
+  StreamState mempty mempty False mempty mempty False Nothing Nothing 0 reasoningOn False mempty
 
 streamCheckInterval :: Int
 streamCheckInterval = 10
@@ -620,7 +749,7 @@ processLine cfg line st
           st'       = st { ssInBlock = False, ssBlockLang = mempty, ssBlockText = mempty }
       in case verdict of
            Block ->
-             let errTok = StreamToken mempty True (Just "blocked_by_codeguard")
+             let errTok = StreamToken mempty True (Just "blocked_by_codeguard") Nothing Nothing
              in (st' { ssTerminated = True, ssCgResult = Just cgResult }, Just errTok)
            _ -> (st', Nothing)
   | otherwise =
@@ -642,6 +771,54 @@ processLines cfg st =
       in case mErr of
            Just err -> (st'', Just err)
            Nothing  -> processLines cfg st''
+
+-- | Length of "</think>", minus one — the maximum number of characters that
+-- could be holding the start of the tag at the end of a chunk without the
+-- full tag being visible yet.
+thinkTagHoldback :: Int
+thinkTagHoldback = T.length "</think>" - 1
+
+-- | Route a chunk of model output to the client, tagging it 'reasoning' or
+-- 'answer' for /chat/stream when reasoning was requested. Holds back up to
+-- 'thinkTagHoldback' characters at a time so a "</think>" tag split across
+-- two NDJSON lines is never missed. No-op passthrough (untagged) when
+-- reasoning wasn't requested for this turn (/complete/stream, or /chat/stream
+-- without include_reasoning).
+emitReasoningRouted :: IORef StreamState -> Chan (Maybe StreamToken) -> Text -> IO ()
+emitReasoningRouted stRef chan content = do
+  st <- readIORef stRef
+  if not (ssReasoningOn st)
+    then writeChan chan (Just (StreamToken content False Nothing Nothing Nothing))
+    else if ssThinkClosed st
+      then writeChan chan (Just (StreamToken content False Nothing (Just "answer") Nothing))
+      else do
+        let combined = ssThinkPending st <> content
+        case T.breakOn "</think>" combined of
+          (before, after)
+            | T.null after -> do
+                let holdLen  = min (T.length combined) thinkTagHoldback
+                    toEmit   = T.dropEnd holdLen combined
+                    pending' = T.takeEnd holdLen combined
+                writeIORef stRef st { ssThinkPending = pending' }
+                unless (T.null toEmit) $
+                  writeChan chan (Just (StreamToken toEmit False Nothing (Just "reasoning") Nothing))
+            | otherwise -> do
+                let answerPart = T.drop (T.length "</think>") after
+                writeIORef stRef st { ssThinkClosed = True, ssThinkPending = mempty }
+                unless (T.null before) $
+                  writeChan chan (Just (StreamToken before False Nothing (Just "reasoning") Nothing))
+                unless (T.null answerPart) $
+                  writeChan chan (Just (StreamToken answerPart False Nothing (Just "answer") Nothing))
+
+-- | Flush any text held back by 'emitReasoningRouted' that never saw a
+-- closing tag (e.g. a truncated trace) before the terminal token is sent.
+flushThinkPending :: IORef StreamState -> Chan (Maybe StreamToken) -> IO ()
+flushThinkPending stRef chan = do
+  st <- readIORef stRef
+  unless (T.null (ssThinkPending st)) $ do
+    let section = if ssThinkClosed st then "answer" else "reasoning"
+    writeIORef stRef st { ssThinkPending = mempty }
+    writeChan chan (Just (StreamToken (ssThinkPending st) False Nothing (Just section) Nothing))
 
 runStreamHeuristicCheck
   :: IORef StreamState
@@ -669,7 +846,7 @@ runStreamHeuristicCheck stRef chan cfg mScreener promptText = do
                 Block -> do
                   modifyIORef' stRef (\s -> s { ssTerminated  = True
                                               , ssScreenResult = mScreen })
-                  writeChan chan (Just (StreamToken mempty True (Just "blocked_by_screener")))
+                  writeChan chan (Just (StreamToken mempty True (Just "blocked_by_screener") Nothing Nothing))
                 _ -> return ()
 
 drainStreamWithGates
@@ -679,8 +856,9 @@ drainStreamWithGates
   -> Config
   -> Maybe Screener
   -> Text
+  -> Maybe Text  -- ^ session id to attach to the terminal token (/chat/stream only)
   -> IO ()
-drainStreamWithGates stRef chan reader cfg mScreener promptText = go BS.empty
+drainStreamWithGates stRef chan reader cfg mScreener promptText mSid = go BS.empty
   where
     go buf = do
       st <- readIORef stRef
@@ -718,12 +896,13 @@ drainStreamWithGates stRef chan reader cfg mScreener promptText = go BS.empty
               Block -> do
                 modifyIORef' stRef (\s -> s { ssTerminated  = True
                                             , ssScreenResult = mScreen })
-                writeChan chan (Just (StreamToken mempty True (Just "blocked_by_screener")))
+                writeChan chan (Just (StreamToken mempty True (Just "blocked_by_screener") Nothing mSid))
               _ -> do
                 case mScreen of
                   Just sr -> modifyIORef' stRef (\s -> s { ssScreenResult = Just sr })
                   Nothing -> return ()
-                writeChan chan (Just token)
+                flushThinkPending stRef chan
+                writeChan chan (Just token { tokenSessionId = mSid })
           else do
             let (newSt, mErr) = feedText cfg (tokenContent token) st
                 newSt'        = newSt { ssTokenCount = ssTokenCount newSt + 1 }
@@ -731,7 +910,7 @@ drainStreamWithGates stRef chan reader cfg mScreener promptText = go BS.empty
             case mErr of
               Just errTok -> writeChan chan (Just errTok)
               Nothing     -> do
-                writeChan chan (Just token)
+                emitReasoningRouted stRef chan (tokenContent token)
                 when (ssTokenCount newSt' `mod` streamCheckInterval == 0) $
                   runStreamHeuristicCheck stRef chan cfg mScreener promptText
 

@@ -98,32 +98,47 @@ spec = describe "Proxy.Types" $ do
 
   describe "StreamToken" $ do
     it "roundtrips a mid-stream token" $ do
-      let t = StreamToken "hello" False Nothing
+      let t = StreamToken "hello" False Nothing Nothing Nothing
       decode (encode t) `shouldBe` Just t
 
     it "roundtrips the done sentinel" $ do
-      let t = StreamToken "" True Nothing
+      let t = StreamToken "" True Nothing Nothing Nothing
       decode (encode t) `shouldBe` Just t
 
     it "uses 'token' and 'done' as JSON keys" $ do
-      case decode (encode (StreamToken "hi" False Nothing)) of
+      case decode (encode (StreamToken "hi" False Nothing Nothing Nothing)) of
         Just (Object m) -> do
           KM.lookup "token" m `shouldBe` Just (String "hi")
           KM.lookup "done"  m `shouldBe` Just (Bool False)
         _ -> expectationFailure "expected JSON object"
 
     it "roundtrips an error token" $ do
-      let t = StreamToken "" True (Just "blocked_by_codeguard")
+      let t = StreamToken "" True (Just "blocked_by_codeguard") Nothing Nothing
       decode (encode t) `shouldBe` Just t
 
     it "error token JSON contains 'error' key" $ do
-      case decode (encode (StreamToken "" True (Just "blocked_by_screener"))) of
+      case decode (encode (StreamToken "" True (Just "blocked_by_screener") Nothing Nothing)) of
         Just (Object m) -> do
           KM.lookup "error" m `shouldBe` Just (String "blocked_by_screener")
           KM.lookup "done"  m `shouldBe` Just (Bool True)
         _ -> expectationFailure "expected JSON object"
 
     it "omits 'error' key when tokenError is Nothing" $ do
-      case decode (encode (StreamToken "hi" False Nothing)) of
+      case decode (encode (StreamToken "hi" False Nothing Nothing Nothing)) of
         Just (Object m) -> KM.lookup "error" m `shouldBe` Nothing
+        _ -> expectationFailure "expected JSON object"
+
+    it "roundtrips a token tagged with a reasoning section" $ do
+      let t = StreamToken "thinking..." False Nothing (Just "reasoning") Nothing
+      decode (encode t) `shouldBe` Just t
+
+    it "roundtrips a terminal token carrying a session_id" $ do
+      let t = StreamToken "" True Nothing Nothing (Just "sess-123")
+      decode (encode t) `shouldBe` Just t
+
+    it "omits 'section' and 'session_id' keys when both are Nothing" $ do
+      case decode (encode (StreamToken "hi" False Nothing Nothing Nothing)) of
+        Just (Object m) -> do
+          KM.lookup "section"    m `shouldBe` Nothing
+          KM.lookup "session_id" m `shouldBe` Nothing
         _ -> expectationFailure "expected JSON object"
