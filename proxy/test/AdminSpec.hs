@@ -134,6 +134,8 @@ adminApiSpec = describe "Admin API" $ do
           , cfgDefaultSystemPrompt   = Nothing
           , cfgRequireAuth           = False
           , cfgMaxRequestsPerUser    = Nothing
+          , cfgRateLimitWindowSeconds = 60
+          , cfgAllowedOrigins        = ["http://localhost:5173", "http://localhost:8000"]
           }
     app <- makeApp cfg conn mgr Nothing Nothing
     writeRules cfgPath sampleRules

@@ -4,10 +4,10 @@ import           Control.Concurrent               (forkIO, threadDelay)
 import           Control.Monad                    (void)
 import qualified Data.ByteString.Lazy.Char8       as LBSC
 import           Network.HTTP.Client              (defaultManagerSettings, newManager)
-import           Network.HTTP.Types               (hContentType, methodPost, status200)
+import           Network.HTTP.Types               (hContentType, methodGet, methodPost, status200)
 import           Network.Wai                      (responseLBS)
 import qualified Network.Wai.Handler.Warp         as Warp
-import           Network.Wai.Test                 (simpleBody)
+import           Network.Wai.Test                 (simpleBody, simpleHeaders)
 import           Test.Hspec
 import           Test.Hspec.Wai
 
@@ -53,6 +53,8 @@ testConfig = Config
   , cfgDefaultSystemPrompt = Nothing
   , cfgRequireAuth         = False
   , cfgMaxRequestsPerUser  = Nothing
+  , cfgRateLimitWindowSeconds = 60
+  , cfgAllowedOrigins      = ["http://localhost:5173", "http://localhost:8000"]
   }
 
 filteredConfig :: Config
@@ -552,3 +554,82 @@ spec = describe "HTTP API" $ do
                   [("Content-Type", "application/json")]
                   "{\"prompt\":\"tell me something\"}"
         liftIO $ LBSC.unpack (simpleBody resp) `shouldNotContain` "blocked_by_screener"
+
+  -- -----------------------------------------------------------------
+  -- Rate limiting (Phase 15.5, Gate 0)
+  -- -----------------------------------------------------------------
+  describe "POST /complete — rate limiting" $ do
+    rlConn <- runIO (initDb ":memory:")
+
+    let maliciousResult = PreScreenResult { psrBenign = 0.05, psrMalicious = 0.95, psrVerdict = Malicious }
+        alwaysMalicious :: PreScreener
+        alwaysMalicious _ = pure (Just maliciousResult)
+        rlConfig = testConfig
+          { cfgMaxRequestsPerUser = Just 1
+          , cfgPreScreener = Just PreScreenConfig
+              { pscUrl = "http://localhost:8003", pscMode = PS.HardBlock, pscThreshold = 0.5 }
+          }
+
+    with (makeApp rlConfig rlConn mgr Nothing (Just alwaysMalicious)) $ do
+
+      it "a caller under the limit still reaches the pre-screener (403, not 429)" $
+        request methodPost "/complete"
+          [("Content-Type", "application/json")]
+          "{\"prompt\":\"hello\"}"
+          `shouldRespondWith` 403
+
+      it "a caller over the limit gets 429 before the pre-screener runs" $ do
+        -- 1st request consumes the only slot in the window (and is itself
+        -- blocked by the always-malicious pre-screener, 403).
+        _ <- request methodPost "/complete"
+               [("Content-Type", "application/json")]
+               "{\"prompt\":\"hello\"}"
+        -- 2nd request is over the limit: 429, not the 403 the pre-screener
+        -- would otherwise always return — proving Gate 0 ran first.
+        request methodPost "/complete"
+          [("Content-Type", "application/json")]
+          "{\"prompt\":\"hello\"}"
+          `shouldRespondWith` 429
+
+      it "429 body carries reason: rate_limit_exceeded" $ do
+        _ <- request methodPost "/complete"
+               [("Content-Type", "application/json")]
+               "{\"prompt\":\"hello\"}"
+        resp <- request methodPost "/complete"
+                  [("Content-Type", "application/json")]
+                  "{\"prompt\":\"hello\"}"
+        liftIO $ LBSC.unpack (simpleBody resp) `shouldContain` "rate_limit_exceeded"
+
+    -- cfgMaxRequestsPerUser omitted (default) — unlimited, no behavior change.
+    with (makeApp testConfig conn mgr Nothing Nothing) $ do
+
+      it "omitting cfgMaxRequestsPerUser leaves rate limiting disabled" $ do
+        _ <- request methodPost "/complete"
+               [("Content-Type", "application/json")]
+               "{\"prompt\":\"hello\"}"
+        request methodPost "/complete"
+          [("Content-Type", "application/json")]
+          "{\"prompt\":\"hello\"}"
+          `shouldRespondWith` 503 -- unaffected: same as the no-rate-limit baseline above
+
+  -- -----------------------------------------------------------------
+  -- CORS allowlist (Phase 15.5)
+  -- -----------------------------------------------------------------
+  describe "CORS" $ do
+    corsConn <- runIO (initDb ":memory:")
+
+    with (makeApp testConfig corsConn mgr Nothing Nothing) $ do
+
+      it "echoes Access-Control-Allow-Origin for an allowlisted origin" $ do
+        resp <- request methodGet "/health" [("Origin", "http://localhost:5173")] ""
+        liftIO $ lookup "Access-Control-Allow-Origin" (simpleHeaders resp)
+          `shouldBe` Just "http://localhost:5173"
+
+      it "default config also permits the proxy's own served-UI origin" $ do
+        resp <- request methodGet "/health" [("Origin", "http://localhost:8000")] ""
+        liftIO $ lookup "Access-Control-Allow-Origin" (simpleHeaders resp)
+          `shouldBe` Just "http://localhost:8000"
+
+      it "omits CORS headers entirely for a non-allowlisted origin" $ do
+        resp <- request methodGet "/health" [("Origin", "http://evil.example")] ""
+        liftIO $ lookup "Access-Control-Allow-Origin" (simpleHeaders resp) `shouldBe` Nothing

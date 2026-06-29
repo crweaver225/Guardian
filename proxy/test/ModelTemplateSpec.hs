@@ -29,6 +29,8 @@ minimalConfig = Config
   , cfgDefaultSystemPrompt = Nothing
   , cfgRequireAuth         = False
   , cfgMaxRequestsPerUser  = Nothing
+  , cfgRateLimitWindowSeconds = 60
+  , cfgAllowedOrigins      = ["http://localhost:5173", "http://localhost:8000"]
   }
 
 modelsBody :: [(String, Bool)] -> String

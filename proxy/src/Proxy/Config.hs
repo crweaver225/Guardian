@@ -58,7 +58,9 @@ data Config = Config
   , cfgAgentJudge          :: Maybe JudgeConfig   -- Gate 5b: agent action judge
   , cfgDefaultSystemPrompt :: Maybe Text          -- prepended to every /chat request
   , cfgRequireAuth         :: Bool                -- reject requests without a valid API key
-  , cfgMaxRequestsPerUser  :: Maybe Int           -- per-user rate limit (future use)
+  , cfgMaxRequestsPerUser  :: Maybe Int           -- per-user rate limit; Nothing = unlimited
+  , cfgRateLimitWindowSeconds :: Int              -- fixed window length for the rate limiter
+  , cfgAllowedOrigins      :: [Text]              -- CORS allowlist (echoed back, not wildcarded)
   } deriving (Show)
 
 -- ---------------------------------------------------------------------------
@@ -91,6 +93,8 @@ data FilterConfig = FilterConfig
   , filterConfigDefaultSystemPrompt :: Maybe Text
   , filterConfigRequireAuth         :: Bool
   , filterConfigMaxRequestsPerUser  :: Maybe Int
+  , filterConfigRateLimitWindowSeconds :: Int
+  , filterConfigAllowedOrigins      :: [Text]
   }
 
 instance FromJSON FilterConfig where
@@ -108,6 +112,8 @@ instance FromJSON FilterConfig where
       <*> o .:? "default_system_prompt"
       <*> o .:? "require_auth"           .!= False
       <*> o .:? "max_requests_per_user"
+      <*> o .:? "rate_limit_window_seconds" .!= 60
+      <*> o .:? "allowed_origins"            .!= defaultAllowedOrigins
 
 data ScreenerYaml = ScreenerYaml
   { syUrl  :: String
@@ -169,6 +175,11 @@ instance FromJSON ClassifierYaml where
       <*> o .:? "rule_id"         .!= "ml-classifier"
       <*> o .:? "stream_trigger"
 
+-- | Vite dev server + the proxy's own served-UI origin, so the out-of-box
+-- dev experience is unaffected by the move away from a wildcard CORS policy.
+defaultAllowedOrigins :: [Text]
+defaultAllowedOrigins = ["http://localhost:5173", "http://localhost:8000"]
+
 -- ---------------------------------------------------------------------------
 -- Loaders
 -- ---------------------------------------------------------------------------
@@ -206,6 +217,8 @@ loadConfig = do
     , cfgDefaultSystemPrompt = filterConfigDefaultSystemPrompt fc
     , cfgRequireAuth         = filterConfigRequireAuth fc
     , cfgMaxRequestsPerUser  = filterConfigMaxRequestsPerUser fc
+    , cfgRateLimitWindowSeconds = filterConfigRateLimitWindowSeconds fc
+    , cfgAllowedOrigins      = filterConfigAllowedOrigins fc
     }
 
 readFilterRules :: FilePath -> IO [FilterRule]
@@ -227,13 +240,13 @@ loadFilterConfig :: FilePath -> IO FilterConfig
 loadFilterConfig path = do
   exists <- doesFileExist path
   if not exists
-    then pure (FilterConfig [] Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing False Nothing)
+    then pure (FilterConfig [] Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing False Nothing 60 defaultAllowedOrigins)
     else do
       result <- Yaml.decodeFileEither path
       case result of
         Left err -> do
           putStrLn $ "Warning: filter config parse error: " <> Yaml.prettyPrintParseException err
-          pure (FilterConfig [] Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing False Nothing)
+          pure (FilterConfig [] Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing False Nothing 60 defaultAllowedOrigins)
         Right fc -> pure fc
 
 parseScreenerYaml :: ScreenerYaml -> Maybe ScreenConfig

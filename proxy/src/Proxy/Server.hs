@@ -20,6 +20,7 @@ import           Data.Map.Strict            (Map)
 import           Data.Maybe                 (fromMaybe)
 import           Data.Text                  (Text)
 import qualified Data.Text                  as T
+import qualified Data.Text.Encoding         as TE
 import           Data.Time                  (NominalDiffTime, UTCTime, defaultTimeLocale,
                                              diffUTCTime, formatTime, getCurrentTime)
 import           Data.UUID                  (UUID, toText)
@@ -64,6 +65,7 @@ import           Proxy.ModelTemplate        (startModelTemplateSync)
 import           Proxy.PreScreen            (PreScreenConfig (..), PreScreenResult (..),
                                              PreScreener, applyPreScreeningPolicy,
                                              preScreenVerdictText)
+import           Proxy.RateLimit            (RateLimiter, checkRateLimit, newRateLimiter)
 import           Proxy.Sandbox              (mkSandbox)
 import           Proxy.Screen               (ScreenConfig (..), Screener,
                                              applyScreeningPolicy)
@@ -172,10 +174,12 @@ makeApp cfg conn mgr mScreener mPreScreener = do
                >> evictLoop
   void $ forkIO evictLoop
 
+  rateLimiter <- newRateLimiter
+
   let servantApp = serve (Proxy @ProxyAPI)
-        (proxyServer (cfgConfigPath cfg) cfgVar conn mgr mScreener mPreScreener inferStatus toolStatus convStore)
+        (proxyServer (cfgConfigPath cfg) cfgVar conn mgr mScreener mPreScreener inferStatus toolStatus convStore rateLimiter)
   let uiDist = "guardian-ui/dist"
-  pure (corsMiddleware (authMiddleware (cfgRequireAuth cfg) conn (spaMiddleware uiDist servantApp)))
+  pure (corsMiddleware (cfgAllowedOrigins cfg) (authMiddleware (cfgRequireAuth cfg) conn (spaMiddleware uiDist servantApp)))
 
 
 proxyServer
@@ -188,14 +192,15 @@ proxyServer
   -> TVar HealthStatus
   -> TVar HealthStatus
   -> ConversationStore
+  -> RateLimiter
   -> Server ProxyAPI
-proxyServer cfgPath cfgVar conn mgr mScreener mPreScreener inferStatus toolStatus convStore
-  =    handleComplete       cfgVar conn mgr mScreener mPreScreener inferStatus
-  :<|> handleCompleteStream cfgVar conn mgr mScreener mPreScreener inferStatus
-  :<|> handleReason         cfgVar conn mgr mScreener mPreScreener inferStatus
-  :<|> handleChat           cfgVar conn mgr mScreener mPreScreener inferStatus convStore
-  :<|> handleChatStream     cfgVar conn mgr mScreener mPreScreener inferStatus convStore
-  :<|> handleAgent          cfgVar conn mgr                        inferStatus toolStatus
+proxyServer cfgPath cfgVar conn mgr mScreener mPreScreener inferStatus toolStatus convStore rateLimiter
+  =    handleComplete       cfgVar conn mgr mScreener mPreScreener inferStatus rateLimiter
+  :<|> handleCompleteStream cfgVar conn mgr mScreener mPreScreener inferStatus rateLimiter
+  :<|> handleReason         cfgVar conn mgr mScreener mPreScreener inferStatus rateLimiter
+  :<|> handleChat           cfgVar conn mgr mScreener mPreScreener inferStatus convStore rateLimiter
+  :<|> handleChatStream     cfgVar conn mgr mScreener mPreScreener inferStatus convStore rateLimiter
+  :<|> handleAgent          cfgVar conn mgr                        inferStatus toolStatus rateLimiter
   :<|> handleHealth
   :<|> handleAudit conn
   :<|> handleAgentAudit conn
@@ -259,11 +264,23 @@ runPreScreener :: Maybe PreScreener -> Text -> IO (Maybe PreScreenResult)
 runPreScreener Nothing         _    = pure Nothing
 runPreScreener (Just preScreen) txt = preScreen txt
 
+-- | Gate 0 — per-user rate limiting, checked before any other gate (and
+-- before the inference-server health check) so an over-limit caller never
+-- reaches PromptGuard or the model at all.
+checkRateLimitGate :: RateLimiter -> Config -> Maybe Text -> Handler ()
+checkRateLimitGate rateLimiter cfg mUid = do
+  verdict <- liftIO $ checkRateLimit rateLimiter cfg (fromMaybe "anonymous" mUid)
+  case verdict of
+    Block -> throwError err429
+      { errBody = encode $ object [ "reason" .= ("rate_limit_exceeded" :: Text) ] }
+    _ -> pure ()
+
 handleComplete
   :: TVar Config -> Connection -> Manager -> Maybe Screener -> Maybe PreScreener
-  -> TVar HealthStatus -> Maybe Text -> ModelRequest -> Handler ModelResponse
-handleComplete cfgVar conn mgr mScreener mPreScreener inferStatus mUid req = do
-  cfg    <- liftIO $ readTVarIO cfgVar
+  -> TVar HealthStatus -> RateLimiter -> Maybe Text -> ModelRequest -> Handler ModelResponse
+handleComplete cfgVar conn mgr mScreener mPreScreener inferStatus rateLimiter mUid req = do
+  cfg <- liftIO $ readTVarIO cfgVar
+  checkRateLimitGate rateLimiter cfg mUid
   status <- liftIO $ readTVarIO inferStatus
   case status of
     Degraded -> throwError err503 { errBody = "Inference server unavailable" }
@@ -376,9 +393,10 @@ runCompletePipeline cfg conn mgr mScreener mPreScreener entryId startTime req ga
 
 handleCompleteStream
   :: TVar Config -> Connection -> Manager -> Maybe Screener -> Maybe PreScreener
-  -> TVar HealthStatus -> Maybe Text -> ModelRequest -> Handler (SourceT IO StreamToken)
-handleCompleteStream cfgVar conn mgr mScreener mPreScreener inferStatus mUid req = do
-  cfg    <- liftIO $ readTVarIO cfgVar
+  -> TVar HealthStatus -> RateLimiter -> Maybe Text -> ModelRequest -> Handler (SourceT IO StreamToken)
+handleCompleteStream cfgVar conn mgr mScreener mPreScreener inferStatus rateLimiter mUid req = do
+  cfg <- liftIO $ readTVarIO cfgVar
+  checkRateLimitGate rateLimiter cfg mUid
   status <- liftIO $ readTVarIO inferStatus
   case status of
     Degraded -> throwError err503 { errBody = "Inference server unavailable" }
@@ -446,9 +464,10 @@ handleCompleteStream cfgVar conn mgr mScreener mPreScreener inferStatus mUid req
 
 handleReason
   :: TVar Config -> Connection -> Manager -> Maybe Screener -> Maybe PreScreener
-  -> TVar HealthStatus -> Maybe Text -> ModelRequest -> Handler ModelResponse
-handleReason cfgVar conn mgr mScreener mPreScreener inferStatus mUid req = do
-  cfg    <- liftIO $ readTVarIO cfgVar
+  -> TVar HealthStatus -> RateLimiter -> Maybe Text -> ModelRequest -> Handler ModelResponse
+handleReason cfgVar conn mgr mScreener mPreScreener inferStatus rateLimiter mUid req = do
+  cfg <- liftIO $ readTVarIO cfgVar
+  checkRateLimitGate rateLimiter cfg mUid
   status <- liftIO $ readTVarIO inferStatus
   case status of
     Degraded -> throwError err503 { errBody = "Inference server unavailable" }
@@ -548,9 +567,10 @@ resolveChatTurn cfg convStore chatReq = do
 --          complete prompt to the inference server.
 handleChat
   :: TVar Config -> Connection -> Manager -> Maybe Screener -> Maybe PreScreener
-  -> TVar HealthStatus -> ConversationStore -> Maybe Text -> ChatRequest -> Handler ChatResponse
-handleChat cfgVar conn mgr mScreener mPreScreener inferStatus convStore mUid chatReq = do
-  cfg    <- liftIO $ readTVarIO cfgVar
+  -> TVar HealthStatus -> ConversationStore -> RateLimiter -> Maybe Text -> ChatRequest -> Handler ChatResponse
+handleChat cfgVar conn mgr mScreener mPreScreener inferStatus convStore rateLimiter mUid chatReq = do
+  cfg <- liftIO $ readTVarIO cfgVar
+  checkRateLimitGate rateLimiter cfg mUid
   status <- liftIO $ readTVarIO inferStatus
   case status of
     Degraded -> throwError err503 { errBody = "Inference server unavailable" }
@@ -587,10 +607,11 @@ handleChat cfgVar conn mgr mScreener mPreScreener inferStatus convStore mUid cha
 -- reaches 'upsertConversation' because 'runCompletePipeline' throws first.
 handleChatStream
   :: TVar Config -> Connection -> Manager -> Maybe Screener -> Maybe PreScreener
-  -> TVar HealthStatus -> ConversationStore -> Maybe Text -> ChatRequest
+  -> TVar HealthStatus -> ConversationStore -> RateLimiter -> Maybe Text -> ChatRequest
   -> Handler (SourceT IO StreamToken)
-handleChatStream cfgVar conn mgr mScreener mPreScreener inferStatus convStore mUid chatReq = do
-  cfg    <- liftIO $ readTVarIO cfgVar
+handleChatStream cfgVar conn mgr mScreener mPreScreener inferStatus convStore rateLimiter mUid chatReq = do
+  cfg <- liftIO $ readTVarIO cfgVar
+  checkRateLimitGate rateLimiter cfg mUid
   status <- liftIO $ readTVarIO inferStatus
   case status of
     Degraded -> throwError err503 { errBody = "Inference server unavailable" }
@@ -670,11 +691,13 @@ handleAgent
   -> Manager
   -> TVar HealthStatus
   -> TVar HealthStatus
+  -> RateLimiter
   -> Maybe Text
   -> AgentRequest
   -> Handler AgentResponse
-handleAgent cfgVar conn mgr inferStatus toolStatus _mUid req = do
-  cfg     <- liftIO $ readTVarIO cfgVar
+handleAgent cfgVar conn mgr inferStatus toolStatus rateLimiter mUid req = do
+  cfg <- liftIO $ readTVarIO cfgVar
+  checkRateLimitGate rateLimiter cfg mUid
   iStatus <- liftIO $ readTVarIO inferStatus
   case iStatus of
     Degraded -> throwError err503 { errBody = "Inference server unavailable" }
@@ -1001,18 +1024,26 @@ infixl 1 <&>
 -- CORS middleware (needed when the Vite dev server runs on a different port)
 -- ---------------------------------------------------------------------------
 
-corsMiddleware :: Wai.Application -> Wai.Application
-corsMiddleware app req respond =
+-- | Echoes the request's @Origin@ back only when it's in @allowedOrigins@
+-- (the standard pattern for a non-wildcard allowlist with multiple valid
+-- origins); a non-allowlisted origin gets no CORS headers at all, which
+-- browsers treat as a same-origin-only response.
+corsMiddleware :: [Text] -> Wai.Application -> Wai.Application
+corsMiddleware allowedOrigins app req respond =
   if Wai.requestMethod req == "OPTIONS"
     then respond $ Wai.responseBuilder status204 corsHeaders mempty
     else app req $ \resp ->
            respond (Wai.mapResponseHeaders (corsHeaders <>) resp)
   where
-    corsHeaders =
-      [ ("Access-Control-Allow-Origin",  "*")
-      , ("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-      , ("Access-Control-Allow-Headers", "Content-Type, X-API-Key, Authorization")
-      ]
+    allowedBS  = map TE.encodeUtf8 allowedOrigins
+    mOrigin    = lookup "Origin" (Wai.requestHeaders req)
+    corsHeaders = case mOrigin of
+      Just origin | origin `elem` allowedBS ->
+        [ ("Access-Control-Allow-Origin",  origin)
+        , ("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+        , ("Access-Control-Allow-Headers", "Content-Type, X-API-Key, Authorization")
+        ]
+      _ -> []
 
 -- ---------------------------------------------------------------------------
 -- SPA static file middleware

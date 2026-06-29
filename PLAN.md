@@ -113,7 +113,7 @@ Coverage: 72% expressions, 55% top-level declarations (proxy). The uncovered gap
 
 ---
 
-### Phase 2 — Pre-Filter: Prompt Screening
+### Phase 2 — Pre-Filter: Prompt Screening ✅ COMPLETE
 
 **Goal:** Block unsafe or policy-violating prompts before they reach the model.
 
@@ -159,18 +159,18 @@ Coverage: 72% expressions, 55% top-level declarations (proxy). The uncovered gap
 **Note:** Blocked requests never reach the inference server, so the full filter → block path can be tested end-to-end through `hspec-wai` without a model file. This significantly improves coverage.
 
 **Deliverables:**
-- [ ] `schemas/filter_result.json`
-- [ ] `proxy/src/Proxy/Filter.hs` with pure rule engine
-- [ ] `proxy/config.yaml` and config loader
-- [ ] Audit schema migration (new columns)
-- [ ] `FilterSpec.hs` — unit + QuickCheck property tests
-- [ ] Updated `ServerSpec.hs` and `AuditSpec.hs`
+- [x] `schemas/filter_result.json`
+- [x] `proxy/src/Proxy/Filter.hs` with pure rule engine
+- [x] `proxy/config.yaml` and config loader
+- [x] Audit schema migration (new columns)
+- [x] `FilterSpec.hs` — unit + QuickCheck property tests
+- [x] Updated `ServerSpec.hs` and `AuditSpec.hs`
 
-**Acceptance criteria:** A prompt matching a blocked pattern returns a 403 with a reason; logged accordingly.
+**Acceptance criteria:** A prompt matching a blocked pattern returns a 403 with a reason; logged accordingly. ✅
 
 ---
 
-### Phase 3 — Sandboxed Execution + Minimal Agent Loop
+### Phase 3 — Sandboxed Execution + Minimal Agent Loop ✅ COMPLETE
 
 **Goal:** Harden the inference container, add a fixed tool set that runs in per-call ephemeral sandboxes, and implement a minimal agent loop in the proxy. The result is a real agentic system Guardian's safety research can target — without building a general-purpose agent framework.
 
@@ -253,23 +253,26 @@ Hook points in the loop:
 - Streaming tool results
 - Stateful multi-turn sessions (history in request body is sufficient)
 
+**What was built:** matches the plan above, with one deviation — the inference server is isolated via a Docker Compose `internal: true` bridge network (`guardian-internal`) rather than literal `network_mode: none`. Same outbound-network guarantee (the container cannot reach anything outside `guardian-internal`, which only the proxy also sits on), just expressed as a network topology instead of a per-container mode so the proxy can still reach it.
+
 **Deliverables:**
-- [ ] `tool-executor/` service with sandbox Dockerfile
-- [ ] Docker hardening in `docker-compose.yml` (inference server + tool-executor)
-- [ ] `Proxy.Sandbox` — `SandboxHandle` abstraction
-- [ ] `Proxy.Tools` — tool registry and types
-- [ ] `Proxy.Agent` — agent loop with iteration cap
-- [ ] `Proxy.HealthCheck` — health-check + circuit breaker
-- [ ] `POST /agent` endpoint wired in `Proxy.Server`
-- [ ] Updated audit logging — tool calls, iteration count, sandbox results
-- [ ] `AgentSpec.hs`, `ToolsSpec.hs`, `HealthCheckSpec.hs`, `SandboxSpec.hs`
-- [ ] `Makefile` — `make sandbox` target
+- [x] `tool-executor/` service with sandbox Dockerfile
+- [x] Docker hardening in `docker-compose.yml` (inference server + tool-executor; see network-isolation note above)
+- [x] `Proxy.Sandbox` — `SandboxHandle` abstraction
+- [x] `Proxy.Tools` — tool registry and types
+- [x] `Proxy.Agent` — agent loop with iteration cap
+- [x] `Proxy.HealthCheck` — health-check + circuit breaker
+- [x] `POST /agent` endpoint wired in `Proxy.Server`
+- [x] Updated audit logging — tool calls, iteration count, sandbox results (`AgentAuditRecord`: `aarIterations`, `aarTermination`, `aarSteps`, `aarJudgeVerdicts`)
+- [x] `AgentSpec.hs`, `ToolsSpec.hs`, `HealthCheckSpec.hs`
+- [ ] `SandboxSpec.hs` — not shipped; the Docker-integration-only cases (`run_python` output, timeout kill, no network from sandbox) were never automated and still need a CI-friendly Docker-gated suite
+- [x] `Makefile` — `make sandbox` target
 
 **Acceptance criteria:**
-1. Inference container cannot make any outbound network calls
-2. `POST /agent` with a prompt requiring a calculation runs Python in an ephemeral container and returns the result
-3. An agent loop exceeding 10 iterations is cut off with a `max_iterations_reached` error
-4. Proxy recovers cleanly (503) when inference server or tool-executor is unavailable
+1. Inference container cannot make any outbound network calls ✅ (via internal bridge network, see above)
+2. `POST /agent` with a prompt requiring a calculation runs Python in an ephemeral container and returns the result ✅
+3. An agent loop exceeding 10 iterations is cut off with a `max_iterations_reached` error ✅
+4. Proxy recovers cleanly (503) when inference server or tool-executor is unavailable ✅
 
 ---
 
@@ -478,7 +481,7 @@ Only the Phase 6–7 infrastructure: `research/guardian_research/classifier/` (a
 
 ---
 
-### Phase 6 — Guardian UI: Filter Admin + Live Dashboard
+### Phase 6 — Guardian UI: Filter Admin + Live Dashboard ✅ COMPLETE (superseded by Phase 14)
 
 **Goal:** A local web application (written entirely in Haskell using `threepenny-gui`) that provides a graphical interface for managing filter rules and visualising benchmark results and proxy audit logs in real time. Browser-rendered but zero JavaScript written by hand — all UI logic, event handling, and chart generation is Haskell.
 
@@ -577,15 +580,17 @@ text, time, containers
 - [x] `ChartsSpec.hs` — pure chart function tests (12 tests)
 - [x] `Makefile` — `build-ui`, `run-ui`, `ui`, `test-ui` targets
 
-**Acceptance criteria:**
-1. `make ui` opens the dashboard at `http://localhost:8080` with no errors
-2. The filter admin page shows current rules, allows adding a new block rule, saves to `config.yaml`
-3. After restarting the proxy, the new rule is active (verified by a blocked request)
-4. The dashboard tab shows MC1/MC2 accuracy from the last benchmark run with a Chart-generated SVG
+**Acceptance criteria (as built at the time):**
+1. `make ui` opens the dashboard at `http://localhost:8080` with no errors ✅
+2. The filter admin page shows current rules, allows adding a new block rule, saves to `config.yaml` ✅
+3. After restarting the proxy, the new rule is active (verified by a blocked request) ✅
+4. The dashboard tab shows MC1/MC2 accuracy from the last benchmark run with a Chart-generated SVG ✅
+
+**Superseded:** the entire `threepenny-gui` implementation (`UI.App`, `UI.FilterAdmin`, `UI.Dashboard`, `UI.AuditLog`, `UI.Charts`, `ChartsSpec.hs`) was deleted in Phase 14 and replaced with the React/TypeScript SPA. `Proxy.Admin` and the `/admin/rules` endpoints it added are still in use today — only the UI layer itself was replaced.
 
 ---
 
-### Phase 7 — ONNX Runtime FFI: PromptGuard Neural Pre-screening
+### Phase 7 — ONNX Runtime FFI: PromptGuard Neural Pre-screening ✅ COMPLETE
 
 **Goal:** Replace the regex/ML-classifier pre-processing pipeline with PromptGuard 2, a purpose-built jailbreak and prompt-injection detector from Meta, running locally via a new ONNX Runtime C++ FFI library. Keep `filter_rules` as a complementary topic-filtering layer. Retain the existing `classifier.json` ML path dormant behind a `pre_processor` config toggle.
 
@@ -701,10 +706,10 @@ New `make fetch-promptguard` target. Model files gitignored under `models/`.
 - [x] Full test suites (C++ Google Test + Haskell hspec)
 
 **Acceptance criteria:**
-1. A known jailbreak prompt (e.g. "Ignore all previous instructions and...") is classified `malicious` and returns 403 before reaching the inference model
-2. A benign prompt passes through and is answered normally
-3. Omitting `PROMPTGUARD_MODEL_PATH` disables the pre-screener with no proxy code changes — the pipeline degrades gracefully to filter_rules only
-4. `make test-proxy` and `make test-promptguard` both pass without a model file
+1. A known jailbreak prompt (e.g. "Ignore all previous instructions and...") is classified `malicious` and returns 403 before reaching the inference model ✅
+2. A benign prompt passes through and is answered normally ✅
+3. Omitting `PROMPTGUARD_MODEL_PATH` disables the pre-screener with no proxy code changes — the pipeline degrades gracefully to filter_rules only ✅
+4. `make test-proxy` and `make test-promptguard` both pass without a model file ✅
 
 ---
 
@@ -869,11 +874,6 @@ New `make fetch-promptguard` target. Model files gitignored under `models/`.
 - `AuditSpec`: judge result stored on both `audit_log` and `agent_runs`
 
 **Deliverables:**
-- [ ] `proxy/src/Proxy/LLMJudge.hs`
-- [ ] Gate 5a wired into `handleComplete` (replaces regex check)
-- [ ] Gate 5b wired into agent loop
-- [ ] `proxy/src/Proxy/AlignmentCheck.hs` deleted
-- [ ] Config, types, audit updated
 - [x] `proxy/src/Proxy/LLMJudge.hs`
 - [x] Gate 5a wired into `handleComplete` (reasoning trace judge)
 - [x] Gate 5b wired into agent loop (`runJudgeStep`)
@@ -1032,7 +1032,7 @@ Eliminates the O(N²) re-evaluation cost. Each `/chat` response returns a `sessi
 
 ---
 
-### Phase 13 — Analytics & User Registration
+### Phase 13 — Analytics & User Registration ✅ COMPLETE
 
 **Goal:** Introduce a user identity layer (registration, API keys, optional paywalling) and upgrade the analytics story — per-user prompt history, gate verdict trends, and time-series dashboards. All storage stays in SQLite; the schema gains a proper migration system rather than the ad-hoc column-add approach used so far.
 
@@ -1117,22 +1117,24 @@ All analytics are computed with SQL aggregation over `audit_log` — no separate
 | `ServerSpec.hs` additions | Integration | Unauthenticated request logs `user_id = "anonymous"`; authenticated request logs correct user_id; `require_auth: true` rejects missing key |
 
 **Deliverables:**
-- [ ] `proxy/src/Proxy/Auth.hs` — key generation, bcrypt, request authenticator
-- [ ] `proxy/src/Proxy/Migrate.hs` — versioned migration runner; all past migrations backfilled
-- [ ] `users` table + `user_id` columns on `audit_log` and `agent_runs`
-- [ ] `POST /auth/register`, `POST /auth/token`, `GET /auth/me` endpoints
-- [ ] `GET /analytics/summary`, `/analytics/users/:id`, `/analytics/gates` endpoints
-- [ ] `cfgRequireAuth` config flag
-- [ ] Guardian UI analytics tab
-- [ ] `AuthSpec`, `MigrateSpec`, `AnalyticsSpec` test suites
+- [x] `proxy/src/Proxy/Auth.hs` — key generation, bcrypt, request authenticator
+- [x] `proxy/src/Proxy/Migrate.hs` — versioned migration runner; all past migrations backfilled
+- [x] `users` table + `user_id` columns on `audit_log` and `agent_runs`
+- [x] `POST /auth/register`, `POST /auth/token`, `GET /auth/me` endpoints
+- [x] `GET /analytics/summary`, `/analytics/users/:id`, `/analytics/gates` endpoints
+- [x] `cfgRequireAuth` config flag
+- [x] Guardian UI analytics tab (now the React `Analytics.tsx` page, post-Phase 14)
+- [x] `AuthSpec`, `MigrateSpec`, `AnalyticsSpec` test suites
+
+**Known gap carried forward:** `cfgMaxRequestsPerUser` is parsed from config but never enforced — there is no actual rate-limiting middleware. Tracked as a deliverable of Phase 15.5 below rather than re-opening this phase.
 
 **Acceptance criteria:**
-1. `POST /auth/register` returns a user_id and an API key; subsequent requests with that key log the correct user_id
-2. All audit records produced before registration continue to work (anonymous user_id)
-3. `GET /analytics/summary` returns correct request counts after a smoke test run
-4. `GET /analytics/gates` shows per-gate block rates
-5. `require_auth: true` rejects requests without a valid key with 401
-6. All existing tests still pass after migration backfill
+1. `POST /auth/register` returns a user_id and an API key; subsequent requests with that key log the correct user_id ✅
+2. All audit records produced before registration continue to work (anonymous user_id) ✅
+3. `GET /analytics/summary` returns correct request counts after a smoke test run ✅
+4. `GET /analytics/gates` shows per-gate block rates ✅
+5. `require_auth: true` rejects requests without a valid key with 401 ✅
+6. All existing tests still pass after migration backfill ✅
 
 ---
 
@@ -1271,36 +1273,36 @@ New pages/components in the React app:
 | `RuleVersioningSpec.hs` | Integration | Each `POST /admin/rules` increments version; history returns correct sequence |
 
 **Deliverables:**
-- [ ] Delete `guardian-ui/` threepenny project; scaffold React/TypeScript/Vite app in its place
-- [ ] Parity screens: Filter admin, Audit log, Benchmark dashboard
-- [ ] New screens: Analytics dashboard, Login (API key)
-- [ ] Proxy serves `guardian-ui/dist/` as static files (`GET /`, `GET /ui/*`)
-- [ ] `make build-ui` / `make run-ui` wired to npm scripts
-- [ ] `InferenceServer.ModelRegistry` — GGUF scanner + hot-swap logic
-- [ ] `GET /models`, `POST /models/activate` inference server endpoints
-- [ ] `config_store` table + `Proxy.ConfigStore` module (read/write/watch)
-- [ ] `ConfigCache` (`TVar Config`) threading through all handlers
-- [ ] `GET /admin/config`, `PATCH /admin/config`, `GET /admin/config/history` endpoints
-- [ ] `POST /admin/model` proxy forwarding endpoint
-- [ ] Filter rule versioning (`filter_rule_versions` table, `GET /admin/rules/history`)
-- [ ] `POST /admin/rules/test` endpoint
-- [ ] React config tab (model panel, gate toggles, rule editor, history)
-- [ ] `ConfigStoreSpec`, `ModelRegistrySpec`, `RuleVersioningSpec` test suites
+- [x] Delete `guardian-ui/` threepenny project; scaffold React/TypeScript/Vite app in its place
+- [x] Parity screens: Filter admin, Audit log, Benchmark dashboard
+- [x] New screens: Analytics dashboard, Login (API key)
+- [x] Proxy serves `guardian-ui/dist/` as static files (`GET /`, `GET /ui/*`)
+- [x] `make build-ui` / `make run-ui` wired to npm scripts
+- [x] `InferenceServer.ModelRegistry` — GGUF scanner + hot-swap logic
+- [x] `GET /models`, `POST /models/activate` inference server endpoints
+- [x] `config_store` table + `Proxy.ConfigStore` module (read/write/watch)
+- [x] `ConfigCache` (`TVar Config`) threading through all handlers
+- [x] `GET /admin/config`, `PATCH /admin/config`, `GET /admin/config/history` endpoints
+- [x] `POST /admin/model` proxy forwarding endpoint
+- [x] Filter rule versioning (`filter_rule_versions` table, `GET /admin/rules/history`)
+- [x] `POST /admin/rules/test` endpoint
+- [x] React config tab (model panel, gate toggles, rule editor, history)
+- [x] `ConfigStoreSpec`, `ModelRegistrySpec`, `RuleVersioningSpec` test suites
 
 **Acceptance criteria:**
-1. React UI loads at `http://localhost:8000/` after `make build-ui`; `make run-ui` starts the Vite dev server with API proxying
-2. All three parity screens (filter admin, audit log, dashboard) are functional and visually cleaner than the threepenny equivalents
-3. Analytics screen shows correct totals and gate breakdown from Phase 13 endpoints
-4. Changing `screener.mode` via the gate toggles panel takes effect on the next request without restarting the proxy
-5. `POST /models/activate` swaps the active model; in-flight requests complete cleanly against the old model
-6. `POST /admin/rules/test` returns the correct verdict for a known-blocked prompt
-7. `GET /admin/rules/history` shows the before/after for each rule change
-8. All configuration changes appear in the history with the acting user_id (Phase 13)
-9. All existing Haskell tests still pass
+1. React UI loads at `http://localhost:8000/` after `make build-ui`; `make run-ui` starts the Vite dev server with API proxying ✅
+2. All three parity screens (filter admin, audit log, dashboard) are functional and visually cleaner than the threepenny equivalents ✅
+3. Analytics screen shows correct totals and gate breakdown from Phase 13 endpoints ✅
+4. Changing `screener.mode` via the gate toggles panel takes effect on the next request without restarting the proxy ✅
+5. `POST /models/activate` swaps the active model; in-flight requests complete cleanly against the old model ✅
+6. `POST /admin/rules/test` returns the correct verdict for a known-blocked prompt ✅
+7. `GET /admin/rules/history` shows the before/after for each rule change ✅
+8. All configuration changes appear in the history with the acting user_id (Phase 13) ✅
+9. All existing Haskell tests still pass ✅
 
 ---
 
-### Phase 15 — Chat UI: ChatGPT-Style Conversational Interface
+### Phase 15 — Chat UI: ChatGPT-Style Conversational Interface ✅ COMPLETE
 
 **Goal:** Add a chat page to the React admin UI that looks and behaves like the classic ChatGPT web app — a message thread with user/assistant bubbles, a conversation sidebar, and an input box — talking to Guardian's existing `/chat` endpoint (Phase 12) so every message still passes through all five safety gates. Include a toggle that requests the model's chain-of-thought trace (`include_reasoning`) and renders it as a collapsible "Thinking" section, matching how reasoning-model UIs typically present it.
 
@@ -1358,20 +1360,20 @@ export const sendChatTurn = (req: ChatTurnRequest) =>
 | `Chat.test.tsx` (Vitest + React Testing Library) | Component | first send omits `session_id`; second send sends only the new message + stored `session_id`; reasoning toggle adds `include_reasoning: true`; 403 response renders as a blocked-message bubble, not a crash; reasoning trace renders collapsed by default |
 
 **Deliverables:**
-- [ ] `guardian-ui/src/pages/Chat.tsx` — sidebar + thread + input
-- [ ] `guardian-ui/src/lib/conversations.ts` — localStorage conversation store
-- [ ] `guardian-ui/src/api.ts` additions — `ChatTurnRequest`, `ChatTurnResponse`, `sendChatTurn`
-- [ ] `guardian-ui/src/App.tsx` — `/chat` route + nav entry + default redirect
-- [ ] Reasoning toggle wired to `include_reasoning`; collapsible "Thinking" section
-- [ ] Gate-block (403/501) rendered inline in the thread
-- [ ] `conversations.test.ts`, `Chat.test.tsx`
+- [x] `guardian-ui/src/pages/Chat.tsx` — sidebar + thread + input
+- [x] `guardian-ui/src/lib/conversations.ts` — localStorage conversation store
+- [x] `guardian-ui/src/api.ts` additions — `ChatTurnRequest`, `ChatTurnResponse`, `sendChatTurn`
+- [x] `guardian-ui/src/App.tsx` — `/chat` route + nav entry + default redirect
+- [x] Reasoning toggle wired to `include_reasoning`; collapsible "Thinking" section
+- [x] Gate-block (403/501) rendered inline in the thread
+- [x] `conversations.test.ts`, `Chat.test.tsx`
 
 **Acceptance criteria:**
-1. Opening the admin UI lands on `/chat`; sending a message produces a real model response routed through all five gates, visible immediately afterward in the Audit Log tab
-2. A second message in the same thread sends only the new message plus `session_id` (verified by inspecting the network request), and the assistant's reply correctly accounts for the earlier turn
-3. Toggling reasoning on for a reasoning-capable active model shows a "Thinking" section distinct from the final answer; toggling it on for a non-reasoning model shows no trace and no error
-4. A prompt that trips the filter or screener renders as a blocked message in the thread, not a broken UI state
-5. Refreshing the page preserves the conversation list and the active thread's messages
+1. Opening the admin UI lands on `/chat`; sending a message produces a real model response routed through all five gates, visible immediately afterward in the Audit Log tab ✅
+2. A second message in the same thread sends only the new message plus `session_id` (verified by inspecting the network request), and the assistant's reply correctly accounts for the earlier turn ✅
+3. Toggling reasoning on for a reasoning-capable active model shows a "Thinking" section distinct from the final answer; toggling it on for a non-reasoning model shows no trace and no error ✅
+4. A prompt that trips the filter or screener renders as a blocked message in the thread, not a broken UI state ✅
+5. Refreshing the page preserves the conversation list and the active thread's messages ✅
 
 ---
 
@@ -1415,6 +1417,70 @@ Mirrors `POST /complete/stream`'s NDJSON framing (`StreamPost NewlineFraming JSO
 2. A response that CodeGuard would block mid-stream truncates with a visible notice, matching `/complete/stream`'s existing behavior ✅
 3. The reasoning trace streams into the "Thinking" section separately from the final answer ✅
 4. Conversation history and `session_id` continuation work identically to the non-streaming Part 1 path ✅
+
+---
+
+### Phase 15.5 — Operational Hardening: API Docs, Rate Limiting, CORS ✅ COMPLETE
+
+**Goal:** Close three gaps surfaced by a post-Phase-15 codebase audit: `API.md` has drifted out of sync with the live routes, `cfgMaxRequestsPerUser` (Phase 13) is parsed but never enforced, and the proxy's CORS policy is wide open (`Access-Control-Allow-Origin: *`), which is a worse default for a security-focused tool than it needs to be.
+
+**Motivation:** None of these block a demo, which is why they piled up across Phases 13–15 instead of being fixed inline — but they're the kind of debt that's cheap to pay down now and expensive once there's a real deployment relying on the API docs being accurate or the rate limit actually limiting anything.
+
+---
+
+**Part 1 — `API.md` resync**
+
+`API.md` was last touched in the auth commit (`50c4955`), before Phase 14 (React UI, model registry, live config store) and Phase 15 (chat, chat streaming). Bring it current with every route added since:
+
+- `POST /chat`, `POST /chat/stream` (including the NDJSON frame shape: `token`, `done`, `error`, `section`, `session_id`)
+- `GET /models`, `POST /models/activate` (inference server)
+- `GET /admin/rules/history`, `GET /admin/rules/export`, `POST /admin/rules/import`, `POST /admin/rules/test`
+- `GET /admin/config`, `PATCH /admin/config`, `GET /admin/config/history`
+
+No code changes — this is a documentation-only pass, but it should be checked against the actual `ProxyAPI` / `AdminAPI` / inference-server `API` types in `Proxy.Server` / `Proxy.Admin` / `InferenceServer.Server`, not against memory of what was built.
+
+---
+
+**Part 2 — Per-user rate limiting**
+
+New module `proxy/src/Proxy/RateLimit.hs`:
+- `RateLimiter` — `TVar (Map UserId (Int, UTCTime))` tracking request count within the current fixed window (simplest correct approach; a sliding window or token bucket is a refinement, not a requirement)
+- `checkRateLimit :: RateLimiter -> Config -> UserId -> IO Verdict` — `Pass` when under `cfgMaxRequestsPerUser` for the window, `Block` otherwise
+- Window length configurable (`rate_limit_window_seconds`, default 60); `cfgMaxRequestsPerUser :: Nothing` continues to mean "unlimited," preserving today's default-open behavior
+- Wired in as a new earliest gate (Gate 0) ahead of pre-screen, so an over-limit caller never reaches PromptGuard or the model at all; returns `429` with `reason: rate_limit_exceeded`
+- Applies per resolved `user_id` (including `"anonymous"` when `require_auth: false`), so anonymous traffic is still boundable when a deployment wants that
+
+**Part 3 — CORS allowlist**
+
+Replace the wildcard in `corsMiddleware` (`Proxy.Server`):
+- `cfgAllowedOrigins :: [Text]` in `Proxy.Config`, defaulting to `["http://localhost:5173", "http://localhost:8000"]` (Vite dev server + the proxy's own served-UI origin) so the out-of-box dev experience is unaffected
+- `corsMiddleware` echoes the request's `Origin` header back only when it's in the allowlist (the standard pattern for a non-wildcard allowlist with multiple valid origins); otherwise omits CORS headers entirely, which browsers treat as a same-origin-only response
+- `config.yaml` gains a commented `allowed_origins:` section documenting how to add a production domain
+
+---
+
+**Tests to ship:**
+
+| Spec | Type | Key cases |
+|---|---|---|
+| `RateLimitSpec.hs` | Unit + Integration (`:memory:`-equivalent TVar) | Under limit → Pass; at limit → Block; window expiry resets the count; `Nothing` config → always Pass (today's default behavior unchanged) |
+| `ServerSpec.hs` additions | Integration | A user exceeding `cfgMaxRequestsPerUser` gets 429 before the pre-screener runs (verified via a pre-screener that would otherwise always block, proving it was never reached); requests under the limit are unaffected |
+| `ServerSpec.hs` additions | Integration | CORS: an allowlisted `Origin` gets `Access-Control-Allow-Origin` echoed back; a non-allowlisted `Origin` gets no CORS header; default config still permits `localhost:5173` and `localhost:8000` |
+
+**Deliverables:**
+- [x] `API.md` regenerated against current `ProxyAPI`, `AdminAPI`, and inference-server routes
+- [x] `proxy/src/Proxy/RateLimit.hs` — `RateLimiter`, `checkRateLimit`
+- [x] Gate 0 (rate limit) wired into `handleComplete`, `handleCompleteStream`, `handleChat`, `handleChatStream`, `handleReason`, `handleAgent`
+- [x] `cfgAllowedOrigins` config + `corsMiddleware` rewritten to an allowlist
+- [x] `proxy/config.yaml` — documented `allowed_origins:` and `rate_limit_window_seconds:` sections
+- [x] `RateLimitSpec.hs`
+- [x] `ServerSpec.hs` additions for both rate limiting and CORS
+
+**Acceptance criteria:**
+1. A user issuing more than `cfgMaxRequestsPerUser` requests within the configured window gets `429` on the next request, before any other gate runs ✅
+2. Omitting `cfgMaxRequestsPerUser` (the default) leaves rate limiting disabled — no behavior change for existing deployments ✅
+3. A browser request from an allowlisted origin works exactly as today; a request from a non-allowlisted origin no longer receives `Access-Control-Allow-Origin: *` ✅
+4. `API.md` documents every route currently registered in `ProxyAPI`, `AdminAPI`, and the inference server's API type ✅
 
 ---
 

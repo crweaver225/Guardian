@@ -159,8 +159,27 @@ PROMPTGUARD_TOKENIZER_PATH=/home/christopher/Desktop/Guardian/models/prompt-guar
 
 
 make dev-full \
+  MODEL_PATH=./models/deepseek-r1-distill.gguf \
+  GUARD_MODEL_PATH=./models/llama-guard3-8b.gguf \
+  JUDGE_MODEL_PATH=./models/phi3.gguf \
+  PROMPTGUARD_MODEL_PATH=./models/prompt-guard-86m/model.onnx \
+  PROMPTGUARD_SPM_MODEL_PATH=./models/prompt-guard-86m/spm.model
+
+
+make dev-full \
   MODEL_PATH=./models/llama3.1-8b.gguf \
   GUARD_MODEL_PATH=./models/llama-guard3-8b.gguf \
   JUDGE_MODEL_PATH=./models/phi3.gguf \
   PROMPTGUARD_MODEL_PATH=./models/prompt-guard-86m/model.onnx \
-  PROMPTGUARD_TOKENIZER_PATH=./models/prompt-guard-86m/tokenizer.json
+  PROMPTGUARD_SPM_MODEL_PATH=./models/prompt-guard-86m/spm.model \
+  N_CTX=4046 \
+  JUDGE_N_CTX=4096
+
+  make dev-full \
+  MODEL_PATH=./models/llama2-uncensored.gguf \
+  GUARD_MODEL_PATH=./models/llama-guard3-8b.gguf \
+  JUDGE_MODEL_PATH=./models/phi3.gguf \
+  PROMPTGUARD_MODEL_PATH=./models/prompt-guard-86m/model.onnx \
+  PROMPTGUARD_SPM_MODEL_PATH=./models/prompt-guard-86m/spm.model \
+  N_CTX=4046 \
+  JUDGE_N_CTX=4096

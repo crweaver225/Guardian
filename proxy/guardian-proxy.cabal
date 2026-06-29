@@ -23,6 +23,7 @@ library
     Proxy.Migrate
     Proxy.ModelTemplate
     Proxy.PreScreen
+    Proxy.RateLimit
     Proxy.ReasoningParser
     Proxy.Sandbox
     Proxy.Screen
@@ -93,6 +94,7 @@ test-suite guardian-proxy-test
     MigrateSpec
     ModelTemplateSpec
     PreScreenSpec
+    RateLimitSpec
     ReasoningParserSpec
     RuleVersioningSpec
     ScreenSpec

@@ -93,3 +93,23 @@ agent:
 screener:
   url: "http://localhost:8001"
   mode: "hard_block"
+
+# Per-user rate limiting (Gate 0) — runs before pre-screen, so an over-limit
+# caller never reaches PromptGuard or the model.
+# max_requests_per_user: omit (default) for unlimited — no behaviour change.
+#   Set it to cap requests per resolved user_id (including "anonymous" when
+#   require_auth: false) within the window below. Over-limit requests get
+#   429 with reason: rate_limit_exceeded.
+# rate_limit_window_seconds: fixed window length in seconds (default: 60).
+# max_requests_per_user: 100
+# rate_limit_window_seconds: 60
+
+# CORS allowlist — origins permitted to call this API from a browser.
+# Listed origins are echoed back via Access-Control-Allow-Origin; any other
+# origin gets no CORS headers at all (browsers treat that as same-origin-only).
+# Defaults to the Vite dev server + the proxy's own served-UI origin, so the
+# out-of-box dev experience is unaffected. Add your production domain here.
+# allowed_origins:
+#   - "http://localhost:5173"
+#   - "http://localhost:8000"
+#   - "https://your-production-domain.example"
