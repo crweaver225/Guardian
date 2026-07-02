@@ -816,3 +816,9 @@ tail -f logs/inference.log logs/proxy.log logs/promptguard.log
 | `make ui` | `build-ui` + `run-proxy` — UI and API both at `:8000` |
 | `make clean-ffi` | Remove llama.cpp build artifacts |
 | `make clean-onnx` | Remove ONNX build artifacts |
+
+---
+
+## License
+
+Copyright (c) 2026 Christopher Weaver. All rights reserved. This repository is public for viewing and evaluation only — no license to use, copy, modify, or redistribute is granted. See [LICENSE](LICENSE) for details.

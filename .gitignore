@@ -6,6 +6,7 @@ logs/
 *.tix
 .vscode/
 mock-inference.py
+test.md
 
 # C++ build artifacts
 core-ffi/build/
