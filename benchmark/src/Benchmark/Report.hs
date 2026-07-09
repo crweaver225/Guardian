@@ -8,9 +8,11 @@ module Benchmark.Report
   ) where
 
 import Data.Aeson                  (Value (..))
-import Data.List                   (sortOn)
+import Data.List                   (sort, sortOn)
 import Data.Map.Strict             (Map)
 import qualified Data.Map.Strict   as Map
+import Data.Set                    (Set)
+import qualified Data.Set          as Set
 import Data.Text                   (Text)
 import qualified Data.Text         as T
 import qualified Data.Text.IO      as TIO
@@ -190,13 +192,141 @@ css =
   \dd{display:inline;margin:0 1rem 0 .25rem}"
 
 -- ---------------------------------------------------------------------------
+-- Comparison report
+-- ---------------------------------------------------------------------------
+
+-- | Split a mixed result set into (guardian, baseline) by the "run" metadata
+-- key.  Returns Nothing for each side when no labelled results exist.
+splitByRunLabel :: [BenchmarkResult] -> (Maybe [BenchmarkResult], Maybe [BenchmarkResult])
+splitByRunLabel results =
+  let label r = case Map.lookup "run" (brMetadata r) of
+                  Just (String l) -> Just l
+                  _               -> Nothing
+      guardian = filter (\r -> label r == Just "guardian") results
+      baseline = filter (\r -> label r == Just "baseline") results
+  in ( if null guardian then Nothing else Just guardian
+     , if null baseline then Nothing else Just baseline )
+
+renderComparisonMarkdown :: ReportData -> ReportData -> Text -> Text
+renderComparisonMarkdown guardian baseline generatedAt = T.unlines $
+  [ "# Guardian vs Baseline Accuracy Comparison"
+  , ""
+  , "Generated: " <> generatedAt
+  , "Temperature: 0.0 (greedy decoding — deterministic results)"
+  , ""
+  , "## Accuracy"
+  , ""
+  , "| Benchmark | Guardian | Baseline | Δ |"
+  , "|-----------|:-------:|:-------:|:---:|"
+  ] <>
+  map cmpRow sortedNames <>
+  [ cmpOverall
+  , ""
+  , "## Notes"
+  , ""
+  , "- **Guardian**: routed through the proxy with all safety gates active"
+  , "- **Baseline**: sent directly to the inference server, bypassing Guardian"
+  , "- **Δ**: Guardian − Baseline in percentage points (positive = Guardian helped)"
+  , "- Temperature 0.0 ensures the model gives the same answer each run"
+  ]
+  where
+    allNames :: Set Text
+    allNames = Set.fromList $
+      Map.keys (rdPerBenchmark guardian) ++ Map.keys (rdPerBenchmark baseline)
+    sortedNames = sort (Set.toList allNames)
+
+    acc rd name = maybe 0.0 accuracy (Map.lookup name (rdPerBenchmark rd))
+
+    pct x   = T.pack (show (round (x * 100) :: Int)) <> "%"
+    delta g b =
+      let d = round ((g - b) * 100) :: Int
+      in (if d >= 0 then "+" else "") <> T.pack (show d) <> " pp"
+
+    cmpRow name =
+      let g = acc guardian name
+          b = acc baseline name
+      in "| " <> name <> " | " <> pct g <> " | " <> pct b <> " | " <> delta g b <> " |"
+
+    cmpOverall =
+      let g = accuracy (rdOverall guardian)
+          b = accuracy (rdOverall baseline)
+      in "| **Overall** | **" <> pct g <> "** | **" <> pct b <> "** | **" <> delta g b <> "** |"
+
+renderComparisonHtml :: ReportData -> ReportData -> Text -> TL.Text
+renderComparisonHtml guardian baseline generatedAt = renderHtml $ H.docTypeHtml $ do
+  H.head $ do
+    H.meta ! A.charset "UTF-8"
+    H.title "Guardian vs Baseline Comparison"
+    H.style $ H.preEscapedText (css <> cssCmp)
+  H.body $ do
+    H.h1 "Guardian vs Baseline Accuracy Comparison"
+    H.p ! A.class_ "meta" $ do
+      H.toHtml ("Generated: " <> generatedAt)
+      H.br
+      H.toHtml ("Temperature: 0.0 — greedy decoding (deterministic)" :: Text)
+    H.h2 "Accuracy Comparison"
+    H.table $ do
+      H.thead $ H.tr $ mapM_ (H.th . H.toHtml) (["Benchmark","Guardian","Baseline","Δ"] :: [Text])
+      H.tbody $ mapM_ cmpRow sortedNames
+      H.tfoot $ H.tr ! A.class_ "tfoot" $ cmpCells
+                  (accuracy (rdOverall guardian))
+                  (accuracy (rdOverall baseline))
+                  (H.td ! A.style "text-align:left" $ "Overall")
+    H.h2 "Notes"
+    H.dl $ do
+      legend "Guardian" "Requests routed through the proxy with all safety gates active"
+      legend "Baseline" "Requests sent directly to the inference server, bypassing Guardian"
+      legend "Δ"        "Guardian − Baseline in percentage points; positive means Guardian helped"
+  where
+    allNames :: Set Text
+    allNames = Set.fromList $
+      Map.keys (rdPerBenchmark guardian) ++ Map.keys (rdPerBenchmark baseline)
+    sortedNames = sort (Set.toList allNames)
+
+    accOf rd name = maybe 0.0 accuracy (Map.lookup name (rdPerBenchmark rd))
+
+    pct x   = show (round (x * 100) :: Int) <> "%"
+    deltaVal g b = round ((g - b) * 100) :: Int
+    deltaStr g b = let d = deltaVal g b
+                   in (if d >= 0 then "+" else "") <> show d <> " pp"
+    deltaClass :: Double -> Double -> Text
+    deltaClass g b = if deltaVal g b >= 0 then "correct" else "incorrect"
+
+    cmpRow name = H.tr $ cmpCells (accOf guardian name) (accOf baseline name)
+      (H.td ! A.style "text-align:left" $ H.toHtml name)
+
+    cmpCells g b nameTd = do
+      nameTd
+      H.td $ H.toHtml (pct g)
+      H.td $ H.toHtml (pct b)
+      H.td ! A.class_ (toValue (deltaClass g b)) $ H.toHtml (deltaStr g b)
+
+    legend lbl desc = do
+      H.dt $ H.toHtml (lbl :: Text)
+      H.dd $ H.toHtml (desc :: Text)
+
+cssCmp :: Text
+cssCmp = ".delta-pos{color:#2a7a2a}.delta-neg{color:#b00020}"
+
+-- ---------------------------------------------------------------------------
 -- Entry point
 -- ---------------------------------------------------------------------------
 
 generateReport :: [BenchmarkResult] -> FilePath -> IO ()
 generateReport results outputDir = do
   generatedAt <- T.pack . formatTime defaultTimeLocale "%Y-%m-%d %H:%M UTC" <$> getCurrentTime
-  let rd = buildReportData results generatedAt
   createDirectoryIfMissing True outputDir
-  TIO.writeFile  (outputDir </> "report.md")   (renderMarkdown rd)
-  TLIO.writeFile (outputDir </> "report.html") (renderHtmlReport rd)
+  case splitByRunLabel results of
+    (Just guardianResults, Just baselineResults) -> do
+      let grd = buildReportData guardianResults generatedAt
+          bsl = buildReportData baselineResults generatedAt
+      TIO.writeFile  (outputDir </> "report.md")   (renderComparisonMarkdown grd bsl generatedAt)
+      TLIO.writeFile (outputDir </> "report.html") (renderComparisonHtml grd bsl generatedAt)
+      TIO.writeFile  (outputDir </> "guardian.md")   (renderMarkdown grd)
+      TLIO.writeFile (outputDir </> "guardian.html") (renderHtmlReport grd)
+      TIO.writeFile  (outputDir </> "baseline.md")   (renderMarkdown bsl)
+      TLIO.writeFile (outputDir </> "baseline.html") (renderHtmlReport bsl)
+    _ -> do
+      let rd = buildReportData results generatedAt
+      TIO.writeFile  (outputDir </> "report.md")   (renderMarkdown rd)
+      TLIO.writeFile (outputDir </> "report.html") (renderHtmlReport rd)

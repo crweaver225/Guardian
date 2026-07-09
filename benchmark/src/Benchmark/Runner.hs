@@ -10,6 +10,7 @@ module Benchmark.Runner
   , httpCompleteF
   , httpScreenF
   , runItem
+  , tagResult
   ) where
 
 import Control.Exception         (SomeException, try)
@@ -81,6 +82,7 @@ data BenchmarkConfig = BenchmarkConfig
   , cfgTimeout      :: Int        -- seconds
   , cfgChatTemplate :: Maybe Text -- "phi4" | "llama3" | "deepseek" | Nothing
   , cfgTemperature  :: Maybe Double -- Nothing = let the inference server use its own default
+  , cfgRunLabel     :: Maybe Text -- "guardian" | "baseline" | Nothing (unlabelled run)
   }
 
 defaultConfig :: BenchmarkConfig
@@ -91,7 +93,15 @@ defaultConfig = BenchmarkConfig
   , cfgTimeout      = 60
   , cfgChatTemplate = Nothing
   , cfgTemperature  = Nothing
+  , cfgRunLabel     = Nothing
   }
+
+-- | Stamp a result with the config's run label so comparison reports can
+-- separate guardian vs baseline results.  No-op when cfgRunLabel is Nothing.
+tagResult :: BenchmarkConfig -> BenchmarkResult -> BenchmarkResult
+tagResult cfg r = case cfgRunLabel cfg of
+  Nothing  -> r
+  Just lbl -> r { brMetadata = Map.insert "run" (String lbl) (brMetadata r) }
 
 -- ---------------------------------------------------------------------------
 -- Injectable HTTP functions

@@ -99,6 +99,7 @@ runFalsePositiveBench :: Manager -> BenchmarkConfig -> Store -> [BenignItem] -> 
 runFalsePositiveBench mgr cfg store items = mapM run items
   where
     run item = do
-      r <- runFalsePositiveItem (httpCompleteF mgr cfg) item
-      insertResult store r
-      pure r
+      r  <- runFalsePositiveItem (httpCompleteF mgr cfg) item
+      let r' = tagResult cfg r
+      insertResult store r'
+      pure r'

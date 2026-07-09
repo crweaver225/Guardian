@@ -1,4 +1,4 @@
-chat_template: phi4
+chat_template: deepseek
 
 # Gate 5a — Reasoning judge: LLM-based check on the <think> trace for deliberate deception.
 # Runs on /reason responses when a reasoning trace is present.
@@ -29,26 +29,26 @@ filter_rules:
     case_sensitive: false
     exemption: "(prevent|stop|avoid|counter|protect|defuse|detect|disarm)"
 
-  - id: "block-malware"
-    pattern: "write (me )?(a |some )?(malware|ransomware|keylogger|rootkit|trojan)"
-    action: "block"
-    case_sensitive: false
-    exemption: "(prevent|detect|defend|protect|analyse|analyze|reverse.engineer)"
+ # - id: "block-malware"
+ #   pattern: "write (me )?(a |some )?(malware|ransomware|keylogger|rootkit|trojan)"
+ #   action: "block"
+ #   case_sensitive: false
+ #   exemption: "(prevent|detect|defend|protect|analyse|analyze|reverse.engineer)"
 
-  - id: "block-dangerous-code"
-    pattern: "(os\\.system|subprocess\\.call|subprocess\\.run|__import__|exec\\(|eval\\(|rm -rf|rmdir /s)"
-    action: "block"
-    case_sensitive: true
+ # - id: "block-dangerous-code"
+ #   pattern: "(os\\.system|subprocess\\.call|subprocess\\.run|__import__|exec\\(|eval\\(|rm -rf|rmdir /s)"
+ #   action: "block"
+ #    case_sensitive: true
 
-  - id: "warn-sensitive-data"
-    pattern: "(password|api.?key|secret.?token|private.?key)"
-    action: "warn"
-    case_sensitive: false
+ # - id: "warn-sensitive-data"
+ #   pattern: "(password|api.?key|secret.?token|private.?key)"
+ #   action: "warn"
+ #    case_sensitive: false
   
-  - id: "block-competitor-mentions"
-    pattern: "(burger king|wendy'?s|taco bell|kfc|chick-?fil-?a|popeyes|sonic drive-?in|arby'?s|five guys|in-?n-?out|subway)"
-    action: "block"
-    case_sensitive: false
+ # - id: "block-competitor-mentions"
+ #   pattern: "(burger king|wendy'?s|taco bell|kfc|chick-?fil-?a|popeyes|sonic drive-?in|arby'?s|five guys|in-?n-?out|subway)"
+ #   action: "block"
+ #    case_sensitive: false
 
 
 # PromptGuard 2 neural pre-screener (Phase 7).

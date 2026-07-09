@@ -60,8 +60,14 @@ spec = do
     it "detects Llama 3 from a hyphenated file name" $
       detectChatTemplate "llama-3-8b-instruct.gguf" `shouldBe` Just Llama3
 
-    it "does not match Llama 2" $
-      detectChatTemplate "llama2-7b.gguf" `shouldBe` Nothing
+    it "detects Llama 2 from a compact file name" $
+      detectChatTemplate "llama2-7b.gguf" `shouldBe` Just Llama2
+
+    it "detects Llama 2 from a hyphenated file name" $
+      detectChatTemplate "llama-2-7b-chat.gguf" `shouldBe` Just Llama2
+
+    it "detects Llama 2 from an uncensored variant" $
+      detectChatTemplate "llama2-uncensored.gguf" `shouldBe` Just Llama2
 
     it "detects Phi from phi3" $
       detectChatTemplate "phi3.gguf" `shouldBe` Just Phi4

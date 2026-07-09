@@ -41,6 +41,8 @@ detectChatTemplate :: Text -> Maybe ChatTemplate
 detectChatTemplate name
   | "deepseek" `T.isInfixOf` lower && "r1" `T.isInfixOf` lower = Just DeepSeekR1
   | "llama3"   `T.isInfixOf` stripped                          = Just Llama3
+  | "llama2"   `T.isInfixOf` stripped                          = Just Llama2
+  | "llama"    `T.isInfixOf` lower && "2" `T.isInfixOf` lower  = Just Llama2
   | "phi"      `T.isInfixOf` lower                              = Just Phi4
   | otherwise                                                   = Nothing
   where

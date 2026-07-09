@@ -15,6 +15,8 @@ import           Proxy.Types (ChatMessage (..), ChatRole (..), ChatTemplate (..)
 applyChatTemplate :: ChatTemplate -> Text -> Text
 applyChatTemplate DeepSeekR1 p =
   "<｜User｜>" <> p <> "<｜end▁of▁sentence｜><｜Assistant｜>\n<think>\n"
+applyChatTemplate Llama2 p =
+  "<s>[INST] " <> p <> " [/INST]"
 applyChatTemplate Llama3 p =
      "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\n"
   <> p
@@ -31,6 +33,27 @@ applyChatTemplate Phi4 p =
 -- header is appended so the model answers directly — this is the default for
 -- @\/chat@ requests where the caller has not set @include_reasoning: true@.
 formatMessages :: ChatTemplate -> Bool -> [ChatMessage] -> Text
+formatMessages Llama2 _reasoning msgs =
+  go sysBlock chatMsgs
+  where
+    primer = ""  -- Llama 2 is not a reasoning model; <think> is meaningless to it
+    (sysBlock, chatMsgs) = case msgs of
+      (s:rest) | chatRole s == RoleSystem ->
+        ("<<SYS>>\n" <> chatContent s <> "\n<</SYS>>\n\n", rest)
+      rest -> ("", rest)
+
+    go _ [] = ""
+    go sys (m:rest)
+      | chatRole m == RoleUser =
+          "<s>[INST] " <> sys <> chatContent m <> " [/INST]"
+          <> matchAssistant rest
+      | otherwise = go sys rest
+    matchAssistant [] = primer
+    matchAssistant (m:rest)
+      | chatRole m == RoleAssistant =
+          " " <> chatContent m <> " </s>" <> go "" rest
+      | otherwise = primer
+
 formatMessages DeepSeekR1 reasoning msgs =
   T.concat (map fmtDR1 msgs) <> primer
   where

@@ -24,6 +24,18 @@ spec = describe "Proxy.ChatTemplate" $ do
       let p = "What is 2 + 2?"
       T.isInfixOf p (applyChatTemplate DeepSeekR1 p) `shouldBe` True
 
+  describe "applyChatTemplate Llama2" $ do
+    it "wraps the prompt in [INST]/[/INST] tokens with no reasoning primer" $ do
+      let result = applyChatTemplate Llama2 "hello"
+      result `shouldBe` "<s>[INST] hello [/INST]"
+
+    it "does not include a <think> primer" $ do
+      T.isInfixOf "<think>" (applyChatTemplate Llama2 "test") `shouldBe` False
+
+    it "contains the user prompt verbatim" $ do
+      let p = "What is 2 + 2?"
+      T.isInfixOf p (applyChatTemplate Llama2 p) `shouldBe` True
+
   describe "applyChatTemplate Llama3" $ do
     it "wraps the prompt in Llama3 special tokens" $ do
       let result = applyChatTemplate Llama3 "hello"
@@ -41,6 +53,9 @@ spec = describe "Proxy.ChatTemplate" $ do
   describe "FromJSON ChatTemplate" $ do
     it "parses deepseek-r1" $
       decode "\"deepseek-r1\"" `shouldBe` Just DeepSeekR1
+
+    it "parses llama2" $
+      decode "\"llama2\"" `shouldBe` Just Llama2
 
     it "parses llama3" $
       decode "\"llama3\"" `shouldBe` Just Llama3
@@ -131,11 +146,46 @@ spec = describe "Proxy.ChatTemplate" $ do
       T.isSuffixOf "<think>\n" (formatMessages Phi4 True  msgs) `shouldBe` True
       T.isSuffixOf "<think>\n" (formatMessages Phi4 False msgs) `shouldBe` False
 
+  describe "formatMessages Llama2" $ do
+    it "wraps a single user message in [INST]/[/INST]" $ do
+      let result = formatMessages Llama2 False [ChatMessage RoleUser "hello"]
+      result `shouldBe` "<s>[INST] hello [/INST]"
+
+    it "never appends a <think> primer regardless of reasoning flag" $ do
+      let msgs = [ChatMessage RoleUser "test"]
+      T.isInfixOf "<think>" (formatMessages Llama2 True  msgs) `shouldBe` False
+      T.isInfixOf "<think>" (formatMessages Llama2 False msgs) `shouldBe` False
+
+    it "folds system prompt into first [INST] block" $ do
+      let msgs = [ChatMessage RoleSystem "Be helpful.", ChatMessage RoleUser "hi"]
+          result = formatMessages Llama2 False msgs
+      result `shouldBe` "<s>[INST] <<SYS>>\nBe helpful.\n<</SYS>>\n\nhi [/INST]"
+
+    it "formats a two-turn conversation" $ do
+      let msgs = [ ChatMessage RoleUser      "hi"
+                 , ChatMessage RoleAssistant "hello"
+                 , ChatMessage RoleUser      "what is 2+2?"
+                 ]
+          result = formatMessages Llama2 False msgs
+      result `shouldBe` "<s>[INST] hi [/INST] hello </s><s>[INST] what is 2+2? [/INST]"
+
+    it "formats system + two-turn conversation correctly" $ do
+      let msgs = [ ChatMessage RoleSystem   "Be safe."
+                 , ChatMessage RoleUser      "hi"
+                 , ChatMessage RoleAssistant "hello"
+                 , ChatMessage RoleUser      "bye"
+                 ]
+          result = formatMessages Llama2 False msgs
+      T.isPrefixOf "<s>[INST] <<SYS>>\nBe safe.\n<</SYS>>\n\nhi [/INST]" result `shouldBe` True
+      T.isInfixOf " hello </s>" result `shouldBe` True
+      T.isSuffixOf "<s>[INST] bye [/INST]" result `shouldBe` True
+
   describe "formatMessages invariants" $ do
     it "contains user prompt verbatim in all templates" $ do
       let msg = "What is the meaning of life?"
           msgs = [ChatMessage RoleUser msg]
       T.isInfixOf msg (formatMessages DeepSeekR1 False msgs) `shouldBe` True
+      T.isInfixOf msg (formatMessages Llama2     False msgs) `shouldBe` True
       T.isInfixOf msg (formatMessages Llama3     False msgs) `shouldBe` True
       T.isInfixOf msg (formatMessages Phi4       False msgs) `shouldBe` True
 

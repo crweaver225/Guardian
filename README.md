@@ -1,5 +1,9 @@
 # Guardian
 
+<p align="center">
+  <img src="guardian_project_logo.png" alt="Guardian logo" width="180" />
+</p>
+
 Guardian is a local AI safety suite that sits between your application and a locally-running language model. Every prompt passes through a layered safety pipeline before reaching the model, and every response is screened before it is returned. Everything runs on your machine — no cloud APIs, no external data transmission.
 
 The core proxy and orchestration layer is written in Haskell. Model inference is handled by llama.cpp via a C FFI bridge. Neural classifiers (PromptGuard) run via ONNX Runtime through a second C FFI bridge. Python is used only for alignment research and interpretability (Phases 8–9).

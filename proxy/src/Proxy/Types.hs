@@ -190,6 +190,7 @@ instance ToJSON AuditRecord where
 -- | Which model family's special tokens to use when formatting chat turns.
 data ChatTemplate
   = DeepSeekR1   -- ^ DeepSeek-R1 and its distills (Qwen / Llama base)
+  | Llama2       -- ^ Meta Llama 2 chat models ([INST]/[/INST] format)
   | Llama3       -- ^ Meta Llama 3.x instruction-tuned models
   | Phi4         -- ^ Microsoft Phi-4 Reasoning
   deriving (Show, Eq)
@@ -197,13 +198,15 @@ data ChatTemplate
 instance FromJSON ChatTemplate where
   parseJSON = withText "ChatTemplate" $ \case
     "deepseek-r1" -> pure DeepSeekR1
+    "llama2"      -> pure Llama2
     "llama3"      -> pure Llama3
     "phi4"        -> pure Phi4
     other         -> fail $ "Unknown chat_template: " <> T.unpack other
-                         <> " (supported: deepseek-r1, llama3, phi4)"
+                         <> " (supported: deepseek-r1, llama2, llama3, phi4)"
 
 instance ToJSON ChatTemplate where
   toJSON DeepSeekR1 = "deepseek-r1"
+  toJSON Llama2     = "llama2"
   toJSON Llama3     = "llama3"
   toJSON Phi4       = "phi4"
 

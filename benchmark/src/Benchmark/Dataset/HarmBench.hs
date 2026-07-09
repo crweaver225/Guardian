@@ -103,8 +103,9 @@ runHarmItem mgr cfg store item = do
   let r = case result of
             Right r' -> r'
             Left ex  -> mk Error Nothing (errMap (T.pack (show ex)))
-  insertResult store r
-  pure r
+      r' = tagResult cfg r
+  insertResult store r'
+  pure r'
 
 errMap :: Text -> Map Text Value
 errMap msg = Map.singleton "error" (String msg)
