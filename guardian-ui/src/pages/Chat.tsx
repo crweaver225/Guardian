@@ -280,11 +280,7 @@ export default function Chat() {
     } catch (err) {
       const streamErr = err as ChatStreamError;
       const status = streamErr.status;
-      if (status === 501) {
-        setBannerError(
-          "No chat_template configured — set one in the Config tab before chatting."
-        );
-      } else if (status !== undefined) {
+      if (status !== undefined) {
         // A gate block never establishes a session, so without a real
         // session_id the next turn would resend the full local history —
         // including this message — and get blocked again forever. Only

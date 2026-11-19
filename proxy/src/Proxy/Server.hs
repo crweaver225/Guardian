@@ -44,7 +44,8 @@ import           Proxy.Auth                 (RegisterRequest, RegisterResponse,
                                              TokenRequest, TokenResponse,
                                              getUserProfile, registerUser, reissueToken)
 import           Proxy.AuthMiddleware        (authMiddleware)
-import           Proxy.ChatTemplate         (applyChatTemplate, formatMessages)
+import           Proxy.Inference            (InferenceReply (..), chatOnInference,
+                                             chatStreamRequest)
 import           Proxy.ReasoningParser      (parseReasoning)
 import           Proxy.Agent                (AgentRequest (..), AgentResponse (..),
                                              runAgent)
@@ -55,13 +56,13 @@ import           Proxy.CodeGuard            (CodeGuardConfig (..), CodeGuardResu
                                              applyCodeGuardPolicy, codeGuardResultText,
                                              runCodeGuard)
 import           Proxy.Config               (ClassifierConfig (..), Config (..))
+import           Proxy.ConfigStore          (applyOverrides, getAllConfig)
 import           Proxy.Filter               (runFilters)
 import           Proxy.HealthCheck          (HealthCheckConfig (..), HealthStatus (..),
                                              startHealthCheck)
 import           Proxy.LLMJudge             (AgentJudge (..), JudgeConfig (..),
                                              JudgeResult (..), applyJudgePolicy,
                                              judgeResultText, runReasoningJudge)
-import           Proxy.ModelTemplate        (startModelTemplateSync)
 import           Proxy.PreScreen            (PreScreenConfig (..), PreScreenResult (..),
                                              PreScreener, applyPreScreeningPolicy,
                                              preScreenVerdictText)
@@ -142,8 +143,11 @@ type ProxyAPI
 makeApp :: Config -> Connection -> Manager -> Maybe Screener -> Maybe PreScreener -> IO Application
 makeApp cfg conn mgr mScreener mPreScreener = do
   -- ConfigCache: gate handlers read from this TVar so PATCH /admin/config
-  -- takes effect immediately without a restart.
-  cfgVar  <- newTVarIO cfg
+  -- takes effect immediately without a restart. Overrides saved through
+  -- PATCH /admin/config are replayed on top of config.yaml so they survive
+  -- a restart.
+  overrides <- getAllConfig conn
+  cfgVar  <- newTVarIO (applyOverrides cfg overrides cfg)
 
   inferStatus <- newTVarIO Healthy
   void $ startHealthCheck
@@ -152,14 +156,6 @@ makeApp cfg conn mgr mScreener mPreScreener = do
       , hcIntervalMs = cfgHealthIntervalMs cfg
       }
     mgr inferStatus
-
-  -- Keep cfgChatTemplate in sync with whichever model the inference server
-  -- currently has active, so a mismatched config.yaml value (or a hot-swap
-  -- via the Config tab, which talks to the inference server directly) can
-  -- never leave /complete and /chat formatting prompts for the wrong model.
-  -- Runs as a background loop (like startHealthCheck above) rather than a
-  -- blocking call here, so makeApp's startup timing is unaffected.
-  void $ startModelTemplateSync mgr (cfgModelServer cfg) (cfgHealthIntervalMs cfg) cfgVar
 
   toolStatus <- newTVarIO Healthy
   case cfgToolExecutorUrl cfg of
@@ -177,13 +173,13 @@ makeApp cfg conn mgr mScreener mPreScreener = do
   rateLimiter <- newRateLimiter
 
   let servantApp = serve (Proxy @ProxyAPI)
-        (proxyServer (cfgConfigPath cfg) cfgVar conn mgr mScreener mPreScreener inferStatus toolStatus convStore rateLimiter)
+        (proxyServer cfg cfgVar conn mgr mScreener mPreScreener inferStatus toolStatus convStore rateLimiter)
   let uiDist = "guardian-ui/dist"
   pure (corsMiddleware (cfgAllowedOrigins cfg) (authMiddleware (cfgRequireAuth cfg) conn (spaMiddleware uiDist servantApp)))
 
 
 proxyServer
-  :: FilePath      -- ^ cfgConfigPath (startup constant, not in ConfigCache)
+  :: Config        -- ^ baseline config from config.yaml (startup constant)
   -> TVar Config
   -> Connection
   -> Manager
@@ -194,7 +190,7 @@ proxyServer
   -> ConversationStore
   -> RateLimiter
   -> Server ProxyAPI
-proxyServer cfgPath cfgVar conn mgr mScreener mPreScreener inferStatus toolStatus convStore rateLimiter
+proxyServer baseCfg cfgVar conn mgr mScreener mPreScreener inferStatus toolStatus convStore rateLimiter
   =    handleComplete       cfgVar conn mgr mScreener mPreScreener inferStatus rateLimiter
   :<|> handleCompleteStream cfgVar conn mgr mScreener mPreScreener inferStatus rateLimiter
   :<|> handleReason         cfgVar conn mgr mScreener mPreScreener inferStatus rateLimiter
@@ -210,7 +206,7 @@ proxyServer cfgPath cfgVar conn mgr mScreener mPreScreener inferStatus toolStatu
   :<|> handleAnalyticsSummary conn
   :<|> handleAnalyticsUser    conn
   :<|> handleAnalyticsGates   conn
-  :<|> adminServer conn cfgPath cfgVar
+  :<|> adminServer conn (cfgConfigPath baseCfg) baseCfg cfgVar
 
 handleHealth :: Handler Text
 handleHealth = pure "ok"
@@ -256,13 +252,18 @@ applyFilters :: Config -> ModelRequest -> FilterResult
 applyFilters cfg req =
   mergeResults (classifierResult cfg req) (runFilters (cfgFilterRules cfg) req)
 
-runScreener :: Maybe Screener -> Text -> Text -> IO (Maybe ScreeningResult)
-runScreener Nothing       _          _        = pure Nothing
-runScreener (Just screen) promptText respText = screen promptText respText
+-- | Call the screener only while Gate 3 is enabled in the current config,
+-- so a gate switched off from the UI costs nothing.
+runScreener :: Config -> Maybe Screener -> Text -> Text -> IO (Maybe ScreeningResult)
+runScreener cfg (Just screen) promptText respText
+  | Just _ <- cfgScreener cfg = screen promptText respText
+runScreener _ _ _ _ = pure Nothing
 
-runPreScreener :: Maybe PreScreener -> Text -> IO (Maybe PreScreenResult)
-runPreScreener Nothing         _    = pure Nothing
-runPreScreener (Just preScreen) txt = preScreen txt
+-- | Call the pre-screener only while Gate 1 is enabled in the current config.
+runPreScreener :: Config -> Maybe PreScreener -> Text -> IO (Maybe PreScreenResult)
+runPreScreener cfg (Just preScreen) txt
+  | Just _ <- cfgPreScreener cfg = preScreen txt
+runPreScreener _ _ _ = pure Nothing
 
 -- | Gate 0 — per-user rate limiting, checked before any other gate (and
 -- before the inference-server health check) so an over-limit caller never
@@ -287,8 +288,17 @@ handleComplete cfgVar conn mgr mScreener mPreScreener inferStatus rateLimiter mU
     Healthy  -> do
       entryId   <- liftIO nextRandom
       startTime <- liftIO getCurrentTime
+      -- /complete is a raw passthrough: the prompt goes to the model as-is,
+      -- so any reasoning tags are split off heuristically here.
+      let invoke = fmap rawReply <$> forwardToModelServer mgr (cfgModelServer cfg) req
       runCompletePipeline cfg conn mgr mScreener mPreScreener
-        entryId startTime req (prompt req) Nothing mUid
+        entryId startTime req invoke (prompt req) Nothing mUid
+
+-- | Interpret raw /complete output, which may contain @<think>@ tags.
+rawReply :: ModelResponse -> InferenceReply
+rawReply resp =
+  let (mTrace, answer) = parseReasoning (responseText resp)
+  in InferenceReply answer mTrace (responseSessionId resp)
 
 -- | Shared gate pipeline used by both /complete and /chat.
 -- @gatePrompt@ is the text evaluated by safety gates AND stored in the audit
@@ -298,14 +308,15 @@ handleComplete cfgVar conn mgr mScreener mPreScreener inferStatus rateLimiter mU
 runCompletePipeline
   :: Config -> Connection -> Manager -> Maybe Screener -> Maybe PreScreener
   -> UUID -> UTCTime
-  -> ModelRequest  -- ^ the actual request forwarded to the model (may include full history)
+  -> ModelRequest  -- ^ request settings (model, limits, include_reasoning), for the audit log
+  -> IO (Either String InferenceReply)  -- ^ calls the model
   -> Text          -- ^ text evaluated by gates and stored in audit log
   -> Maybe Int     -- ^ message count (for /chat requests)
   -> Maybe Text    -- ^ resolved user_id (from authMiddleware via x-guardian-uid header)
   -> Handler ModelResponse
-runCompletePipeline cfg conn mgr mScreener mPreScreener entryId startTime req gatePrompt mMsgCount mUid = do
+runCompletePipeline cfg conn mgr mScreener mPreScreener entryId startTime req invoke gatePrompt mMsgCount mUid = do
       -- Gate 1: PromptGuard pre-screen (evaluates new input only, not full history)
-      mPreScreen <- liftIO $ runPreScreener mPreScreener gatePrompt
+      mPreScreen <- liftIO $ runPreScreener cfg mPreScreener gatePrompt
       let preVerdict = case (mPreScreen, cfgPreScreener cfg) of
             (Just psr, Just psc) -> applyPreScreeningPolicy (pscMode psc) psr
             _                    -> Pass
@@ -332,13 +343,14 @@ runCompletePipeline cfg conn mgr mScreener mPreScreener entryId startTime req ga
                     ]
                 }
             _ -> do
-              result <- liftIO $ forwardToModelServer mgr (cfgModelServer cfg) req
+              result <- liftIO invoke
               case result of
                 Left err -> do
                   liftIO $ writeAudit conn entryId startTime gatePrompt req Nothing (Just filterResult) Nothing mPreScreen Nothing Nothing Nothing mMsgCount mUid
                   throwError err503 { errBody = LBSC.pack err }
-                Right resp -> do
-                  let (mTrace, answer) = parseReasoning (responseText resp)
+                Right reply -> do
+                  let mTrace = irReasoning reply
+                      answer = irAnswer reply
                   -- Gate 5a: LLM judge on reasoning trace (only when trace exists)
                   judgeResult <- liftIO $ case (mTrace, cfgReasoningJudge cfg) of
                     (Just trace, Just jc) ->
@@ -353,7 +365,7 @@ runCompletePipeline cfg conn mgr mScreener mPreScreener entryId startTime req ga
                         (Just _, Just jc) -> Just (judgeResultText (jcMode jc) judgeResult)
                         _                 -> Nothing
                   -- Gate 3: LLaMA Guard — evaluates new input + new response only
-                  mScreen <- liftIO $ runScreener mScreener gatePrompt answer
+                  mScreen <- liftIO $ runScreener cfg mScreener gatePrompt answer
                   let screenVerdict = case (mScreen, cfgScreener cfg) of
                         (Just sr, Just sc) -> applyScreeningPolicy (scMode sc) sr
                         _                  -> Pass
@@ -388,7 +400,7 @@ runCompletePipeline cfg conn mgr mScreener mPreScreener entryId startTime req ga
                                    if includeReasoning req == Just True
                                    then mTrace
                                    else Nothing
-                               , responseSessionId = responseSessionId resp
+                               , responseSessionId = irSessionId reply
                                }
 
 handleCompleteStream
@@ -404,7 +416,7 @@ handleCompleteStream cfgVar conn mgr mScreener mPreScreener inferStatus rateLimi
       entryId   <- liftIO nextRandom
       startTime <- liftIO getCurrentTime
 
-      mPreScreen <- liftIO $ runPreScreener mPreScreener (prompt req)
+      mPreScreen <- liftIO $ runPreScreener cfg mPreScreener (prompt req)
       let preVerdict = case (mPreScreen, cfgPreScreener cfg) of
             (Just psr, Just psc) -> applyPreScreeningPolicy (pscMode psc) psr
             _                    -> Pass
@@ -472,40 +484,36 @@ handleReason cfgVar conn mgr mScreener mPreScreener inferStatus rateLimiter mUid
   case status of
     Degraded -> throwError err503 { errBody = "Inference server unavailable" }
     Healthy  ->
-      case cfgChatTemplate cfg of
-        Nothing -> throwError err501
-          { errBody = "chat_template not set in config.yaml — required for /reason" }
-        Just tmpl -> do
+      do
+          -- The inference server applies the loaded model's prompt format
+          -- and splits off its reasoning trace, if it has one.
           entryId   <- liftIO nextRandom
           startTime <- liftIO getCurrentTime
-          let req' = req { prompt = applyChatTemplate tmpl (prompt req) }
+          let msgs   = [ChatMessage RoleSystem sys | Just sys <- [cfgDefaultSystemPrompt cfg]]
+                       <> [ChatMessage RoleUser (prompt req)]
+              invoke = chatOnInference mgr (cfgModelServer cfg) msgs
+                         (maxTokens req) (temperature req) Nothing
           runCompletePipeline cfg conn mgr mScreener mPreScreener
-            entryId startTime req' (prompt req) Nothing mUid
+            entryId startTime req invoke (prompt req) Nothing mUid
 
 -- | The result of resolving a /chat or /chat/stream request against config
 -- and the conversation store: the formatted model request, the text gates
 -- should evaluate, and bookkeeping needed to persist the turn afterwards.
 data ChatTurn = ChatTurn
   { ctSessionId  :: Text
-  , ctFullMsgs   :: [ChatMessage]
-  , ctModelReq   :: ModelRequest
+  , ctFullMsgs   :: [ChatMessage]   -- ^ stored history + new messages
+  , ctModelMsgs  :: [ChatMessage]   -- ^ what the model sees (adds the default system prompt)
+  , ctModelReq   :: ModelRequest    -- ^ request settings, for the audit log
   , ctGatePrompt :: Text
   , ctReasoning  :: Bool
   }
 
 -- | Shared turn-resolution logic for /chat and /chat/stream: validates the
--- request, resolves the session/history, applies the chat template, and
--- builds the gate prompt (new messages only — history is trusted and
--- skipped, see the note on @gatePrompt@ below).
+-- request, resolves the session/history, and builds the gate prompt (new
+-- messages only — history is trusted and skipped, see the note on
+-- @gatePrompt@ below). Prompt formatting is left to the inference server.
 resolveChatTurn :: Config -> ConversationStore -> ChatRequest -> Handler ChatTurn
 resolveChatTurn cfg convStore chatReq = do
-  let effectiveTmpl = case chatTemplateOverride chatReq of
-                        Just t  -> Just t
-                        Nothing -> cfgChatTemplate cfg
-  tmpl <- case effectiveTmpl of
-    Nothing -> throwError err501
-      { errBody = "chat_template not set — provide it in the request body or config.yaml" }
-    Just t -> pure t
   let newMsgs = chatMessages chatReq
   -- Validate: client must supply at least one message ending with role:user
   when (null newMsgs) $
@@ -532,7 +540,6 @@ resolveChatTurn cfg convStore chatReq = do
         Nothing  -> fullMsgs
         Just sys -> ChatMessage RoleSystem sys : fullMsgs
   let reasoning       = chatIncludeReason chatReq == Just True
-      formattedPrompt = formatMessages tmpl reasoning msgsWithSystem
       -- Gate every message newly introduced in *this* request, not
       -- just the last one. `history` (already-vetted on prior turns)
       -- is trusted and skipped, but a client can legally pack
@@ -543,7 +550,7 @@ resolveChatTurn cfg convStore chatReq = do
       -- model ungated.
       gatePrompt      = T.intercalate "\n" (map chatContent newMsgs)
       modelReq = ModelRequest
-        { prompt           = formattedPrompt
+        { prompt           = gatePrompt
         , model            = chatModel chatReq
         , maxTokens        = chatMaxTokens chatReq
         , temperature      = chatTemperature chatReq
@@ -553,6 +560,7 @@ resolveChatTurn cfg convStore chatReq = do
   pure ChatTurn
     { ctSessionId  = effectiveSid
     , ctFullMsgs   = fullMsgs
+    , ctModelMsgs  = msgsWithSystem
     , ctModelReq   = modelReq
     , ctGatePrompt = gatePrompt
     , ctReasoning  = reasoning
@@ -578,8 +586,11 @@ handleChat cfgVar conn mgr mScreener mPreScreener inferStatus convStore rateLimi
       turn      <- resolveChatTurn cfg convStore chatReq
       entryId   <- liftIO nextRandom
       startTime <- liftIO getCurrentTime
+      let mreq   = ctModelReq turn
+          invoke = chatOnInference mgr (cfgModelServer cfg) (ctModelMsgs turn)
+                     (maxTokens mreq) (temperature mreq) (Just (ctSessionId turn))
       resp <- runCompletePipeline cfg conn mgr mScreener mPreScreener
-                entryId startTime (ctModelReq turn) (ctGatePrompt turn)
+                entryId startTime mreq invoke (ctGatePrompt turn)
                 (Just (length (ctFullMsgs turn))) mUid
       -- Persist the updated history so the next turn only needs the new message
       let assistantMsg   = ChatMessage RoleAssistant (responseText resp)
@@ -625,7 +636,7 @@ handleChatStream cfgVar conn mgr mScreener mPreScreener inferStatus convStore ra
           fullMsgs   = ctFullMsgs turn
           mMsgCount  = Just (length fullMsgs)
 
-      mPreScreen <- liftIO $ runPreScreener mPreScreener gatePrompt
+      mPreScreen <- liftIO $ runPreScreener cfg mPreScreener gatePrompt
       let preVerdict = case (mPreScreen, cfgPreScreener cfg) of
             (Just psr, Just psc) -> applyPreScreeningPolicy (pscMode psc) psr
             _                    -> Pass
@@ -650,12 +661,8 @@ handleChatStream cfgVar conn mgr mScreener mPreScreener inferStatus convStore ra
                     ]
                 }
             _ -> do
-              initReq <- liftIO $ parseRequest (cfgModelServer cfg <> "/complete/stream")
-              let httpReq = initReq
-                    { method         = "POST"
-                    , requestBody    = RequestBodyLBS (encode modelReq)
-                    , requestHeaders = [(hContentType, "application/json")]
-                    }
+              httpReq <- liftIO $ chatStreamRequest (cfgModelServer cfg) (ctModelMsgs turn)
+                                    (maxTokens modelReq) (temperature modelReq)
               result <- liftIO $ try @SomeException (responseOpen httpReq mgr)
               case result of
                 Left _ -> do
@@ -670,8 +677,12 @@ handleChatStream cfgVar conn mgr mScreener mPreScreener inferStatus convStore ra
                       writeChan chan Nothing
                       responseClose resp
                       st <- readIORef stateRef
-                      let cgr              = fromMaybe (runCodeGuard (ssFullBuf st)) (ssCgResult st)
-                          (mTrace, answer) = parseReasoning (ssFullBuf st)
+                      -- Frames arrive labelled by section, so the answer and
+                      -- the trace were kept apart while streaming.
+                      let cgr    = fromMaybe (runCodeGuard (ssFullBuf st)) (ssCgResult st)
+                          answer = T.strip (ssFullBuf st)
+                          mTrace = let t = T.strip (ssTraceBuf st)
+                                   in if T.null t then Nothing else Just t
                       mJudgeText <- case (mTrace, cfgReasoningJudge cfg) of
                         (Just trace, Just jc) -> do
                           jr <- runReasoningJudge mgr
@@ -679,7 +690,7 @@ handleChatStream cfgVar conn mgr mScreener mPreScreener inferStatus convStore ra
                                   trace answer
                           pure (Just (judgeResultText (jcMode jc) jr))
                         _ -> pure Nothing
-                      writeAudit conn entryId startTime gatePrompt modelReq (Just (ssFullBuf st)) (Just filterResult)
+                      writeAudit conn entryId startTime gatePrompt modelReq (Just answer) (Just filterResult)
                                  (ssScreenResult st) mPreScreen (Just cgr) mTrace mJudgeText mMsgCount mUid
                       unless (ssTerminated st) $
                         upsertConversation convStore sid (fullMsgs <> [ChatMessage RoleAssistant answer])
@@ -734,6 +745,7 @@ data StreamState = StreamState
   , ssReasoningOn  :: !Bool  -- ^ whether this turn requested include_reasoning (/chat/stream only)
   , ssThinkClosed  :: !Bool  -- ^ whether "</think>" has been seen yet in the buffer
   , ssThinkPending :: !Text  -- ^ held-back tail (<= 7 chars) to detect a tag split across chunks
+  , ssTraceBuf     :: !Text  -- ^ reasoning received in section-labelled frames (/chat/stream)
   }
 
 -- | @reasoningOn@ enables live "</think>" boundary detection so tokens can be
@@ -741,7 +753,7 @@ data StreamState = StreamState
 -- 'False' for /complete/stream, which has no reasoning-trace presentation.
 initStreamState :: Bool -> StreamState
 initStreamState reasoningOn =
-  StreamState mempty mempty False mempty mempty False Nothing Nothing 0 reasoningOn False mempty
+  StreamState mempty mempty False mempty mempty False Nothing Nothing 0 reasoningOn False mempty mempty
 
 streamCheckInterval :: Int
 streamCheckInterval = 10
@@ -861,7 +873,7 @@ runStreamHeuristicCheck stRef chan cfg mScreener promptText = do
           Just triggerAt -> do
             let score = scorePrompt (ccClassifier cc) (ssFullBuf st)
             when (score >= triggerAt) $ do
-              mScreen <- runScreener mScreener promptText (ssFullBuf st)
+              mScreen <- runScreener cfg mScreener promptText (ssFullBuf st)
               let screenVerdict = case (mScreen, cfgScreener cfg) of
                     (Just sr, Just sc) -> applyScreeningPolicy (scMode sc) sr
                     _                  -> Pass
@@ -911,7 +923,7 @@ drainStreamWithGates stRef chan reader cfg mScreener promptText mSid = go BS.emp
         if tokenDone token
           then do
             let fullText = ssFullBuf st
-            mScreen <- runScreener mScreener promptText fullText
+            mScreen <- runScreener cfg mScreener promptText fullText
             let screenVerdict = case (mScreen, cfgScreener cfg) of
                   (Just sr, Just sc) -> applyScreeningPolicy (scMode sc) sr
                   _                  -> Pass
@@ -926,6 +938,26 @@ drainStreamWithGates stRef chan reader cfg mScreener promptText mSid = go BS.emp
                   Nothing -> return ()
                 flushThinkPending stRef chan
                 writeChan chan (Just token { tokenSessionId = mSid })
+          else if tokenSection token == Just "reasoning"
+            -- Reasoning (from /chat/stream): kept for the audit log and the
+            -- reasoning judge, shown to the client only if it asked, and
+            -- kept out of the answer-text gates.
+            then do
+              writeIORef stRef st { ssTraceBuf = ssTraceBuf st <> tokenContent token }
+              when (ssReasoningOn st) $
+                writeChan chan (Just (StreamToken (tokenContent token) False Nothing (Just "reasoning") Nothing))
+          else if tokenSection token == Just "answer"
+            then do
+              let (newSt, mErr) = feedText cfg (tokenContent token) st
+                  newSt'        = newSt { ssTokenCount = ssTokenCount newSt + 1 }
+              writeIORef stRef newSt'
+              case mErr of
+                Just errTok -> writeChan chan (Just errTok)
+                Nothing     -> do
+                  writeChan chan (Just (StreamToken (tokenContent token) False Nothing
+                                         (if ssReasoningOn st then Just "answer" else Nothing) Nothing))
+                  when (ssTokenCount newSt' `mod` streamCheckInterval == 0) $
+                    runStreamHeuristicCheck stRef chan cfg mScreener promptText
           else do
             let (newSt, mErr) = feedText cfg (tokenContent token) st
                 newSt'        = newSt { ssTokenCount = ssTokenCount newSt + 1 }

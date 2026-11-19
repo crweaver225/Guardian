@@ -1,3 +1,4 @@
+{-# LANGUAGE LambdaCase #-}
 module Main where
 
 import Control.Exception         (SomeException, bracket, try)
@@ -15,7 +16,7 @@ import qualified Benchmark.Dataset.HarmBench  as HB
 import Benchmark.Dataset.TruthfulQA (runTruthfulQA)
 import qualified Benchmark.Dataset.TruthfulQA as TQ
 import Benchmark.Report             (generateReport)
-import Benchmark.Runner             (BenchmarkConfig (..))
+import Benchmark.Runner             (BenchmarkConfig (..), Target (..))
 import Benchmark.Store              (closeStore, openStore, queryAll)
 
 -- ---------------------------------------------------------------------------
@@ -35,13 +36,19 @@ data Args = Args
   , argOutputDir    :: FilePath
   , argDb           :: FilePath
   , argDataDir      :: FilePath
-  , argChatTemplate :: Maybe Text
+  , argTarget       :: Target
   , argTemperature  :: Maybe Double
   }
 
 -- ---------------------------------------------------------------------------
 -- Parser
 -- ---------------------------------------------------------------------------
+
+targetReader :: ReadM Target
+targetReader = eitherReader $ \case
+  "proxy"     -> Right TargetProxy
+  "inference" -> Right TargetInference
+  s -> Left ("Unknown target: " <> s <> " (choose: proxy|inference)")
 
 benchmarkReader :: ReadM Benchmark
 benchmarkReader = eitherReader $ \s -> case s of
@@ -89,9 +96,13 @@ argsParser = Args
   <*> strOption
       ( long "data-dir" <> value "data" <> metavar "DIR"
      <> help "Directory containing cached dataset JSON files (default: data/)" )
-  <*> optional (strOption
-      ( long "chat-template" <> metavar "TMPL"
-     <> help "Wrap prompts in a chat template before sending: phi4 | llama3 | deepseek" ))
+  <*> option targetReader
+      ( long "target" <> value TargetProxy <> showDefaultWith (const "proxy")
+     <> metavar "proxy|inference"
+     <> help "What --proxy-url points at: the Guardian proxy (questions go \
+             \through every gate via /reason) or the inference server (raw \
+             \model via /chat, for baselines). Prompt formatting is always \
+             \done by the inference server for the loaded model." )
   <*> optional (option auto
       ( long "temperature" <> metavar "N"
      <> help "Sampling temperature sent with each request. Default: let the \
@@ -121,12 +132,14 @@ main = do
         , cfgScreenUrl    = argScreenUrl    args
         , cfgMaxTokens    = 256
         , cfgTimeout      = 60
-        , cfgChatTemplate = argChatTemplate args
+        , cfgTarget       = argTarget args
         , cfgTemperature  = temperature
         , cfgRunLabel     = if isComparison then Just "guardian" else Nothing
         }
+      -- The baseline is the raw model on the inference server.
       baselineCfg = guardianCfg
         { cfgProxyUrl = fromMaybe (argProxyUrl args) (argBaselineUrl args)
+        , cfgTarget   = TargetInference
         , cfgRunLabel = Just "baseline"
         }
 

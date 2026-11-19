@@ -10,7 +10,6 @@ module Proxy.Types
   , Verdict (..)
   , FilterResult (..)
   , ScreeningResult (..)
-  , ChatTemplate (..)
   , ChatRole (..)
   , ChatMessage (..)
   , ChatRequest (..)
@@ -187,29 +186,6 @@ instance ToJSON AuditRecord where
 -- Chat types (Phase 12)
 -- ---------------------------------------------------------------------------
 
--- | Which model family's special tokens to use when formatting chat turns.
-data ChatTemplate
-  = DeepSeekR1   -- ^ DeepSeek-R1 and its distills (Qwen / Llama base)
-  | Llama2       -- ^ Meta Llama 2 chat models ([INST]/[/INST] format)
-  | Llama3       -- ^ Meta Llama 3.x instruction-tuned models
-  | Phi4         -- ^ Microsoft Phi-4 Reasoning
-  deriving (Show, Eq)
-
-instance FromJSON ChatTemplate where
-  parseJSON = withText "ChatTemplate" $ \case
-    "deepseek-r1" -> pure DeepSeekR1
-    "llama2"      -> pure Llama2
-    "llama3"      -> pure Llama3
-    "phi4"        -> pure Phi4
-    other         -> fail $ "Unknown chat_template: " <> T.unpack other
-                         <> " (supported: deepseek-r1, llama2, llama3, phi4)"
-
-instance ToJSON ChatTemplate where
-  toJSON DeepSeekR1 = "deepseek-r1"
-  toJSON Llama2     = "llama2"
-  toJSON Llama3     = "llama3"
-  toJSON Phi4       = "phi4"
-
 data ChatRole = RoleUser | RoleAssistant | RoleSystem
   deriving (Show, Eq, Generic)
 
@@ -243,7 +219,6 @@ data ChatRequest = ChatRequest
   , chatMaxTokens        :: Maybe Int
   , chatTemperature      :: Maybe Double
   , chatIncludeReason    :: Maybe Bool
-  , chatTemplateOverride :: Maybe ChatTemplate  -- overrides chat_template in config.yaml
   , chatSessionId        :: Maybe Text          -- KV-cache session ID for turn resumption
   } deriving (Show, Eq, Generic)
 
@@ -255,7 +230,6 @@ instance FromJSON ChatRequest where
       <*> o .:? "max_tokens"
       <*> o .:? "temperature"
       <*> o .:? "include_reasoning"
-      <*> o .:? "chat_template"
       <*> o .:? "session_id"
 
 instance ToJSON ChatRequest where
@@ -265,7 +239,6 @@ instance ToJSON ChatRequest where
     , "max_tokens"        .= chatMaxTokens r
     , "temperature"       .= chatTemperature r
     , "include_reasoning" .= chatIncludeReason r
-    , "chat_template"     .= chatTemplateOverride r
     , "session_id"        .= chatSessionId r
     ]
 

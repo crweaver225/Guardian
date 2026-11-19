@@ -22,8 +22,9 @@ import           Servant
 
 import           Proxy.Config           (Config, readFilterRules, writeRules)
 import           Proxy.ConfigStore      (ConfigHistoryEntry (..), ConfigPatch (..),
-                                        applyConfigPatch, applyPatchToConfig,
-                                        getAllConfig, getConfigHistory, unPatch)
+                                        applyConfigPatch, applyOverrides,
+                                        effectiveGateState, getAllConfig,
+                                        getConfigHistory, unPatch)
 import           Proxy.Filter           (FilterRule, runFilters)
 import           Proxy.Types            (FilterResult (..), ModelRequest (..), verdictText)
 
@@ -135,16 +136,21 @@ instance ToJSON ConfigPatchResponse where
 -- Server
 -- ---------------------------------------------------------------------------
 
-adminServer :: Connection -> FilePath -> TVar Config -> Server AdminAPI
-adminServer conn cfgPath cfgVar
+adminServer
+  :: Connection
+  -> FilePath
+  -> Config      -- ^ baseline: the config loaded from config.yaml at startup
+  -> TVar Config
+  -> Server AdminAPI
+adminServer conn cfgPath baseCfg cfgVar
   =    handleGetRules      cfgPath
   :<|> handleSaveRules     conn cfgPath
   :<|> handleTestRules
   :<|> handleRulesHistory  conn
   :<|> handleExportRules   cfgPath
   :<|> handleImportRules   conn cfgPath
-  :<|> handleGetConfig     conn
-  :<|> handlePatchConfig   conn cfgVar
+  :<|> handleGetConfig     conn baseCfg
+  :<|> handlePatchConfig   conn baseCfg cfgVar
   :<|> handleConfigHistory conn
 
 -- ---------------------------------------------------------------------------
@@ -204,18 +210,26 @@ handleImportRules = handleSaveRules
 -- Config store handlers
 -- ---------------------------------------------------------------------------
 
-handleGetConfig :: Connection -> Handler (Map Text Text)
-handleGetConfig conn = liftIO (getAllConfig conn)
+-- | Every stored override, plus the effective enabled/mode state of every
+-- gate (the gate entries always reflect what the proxy is actually doing,
+-- including gates configured only in config.yaml).
+handleGetConfig :: Connection -> Config -> Handler (Map Text Text)
+handleGetConfig conn baseCfg = liftIO $ do
+  ov <- getAllConfig conn
+  pure (Map.union (effectiveGateState baseCfg ov) ov)
 
 handlePatchConfig
-  :: Connection -> TVar Config -> ConfigPatch -> Maybe Text -> Handler ConfigPatchResponse
-handlePatchConfig conn cfgVar patch mUid = do
+  :: Connection -> Config -> TVar Config -> ConfigPatch -> Maybe Text
+  -> Handler ConfigPatchResponse
+handlePatchConfig conn baseCfg cfgVar patch mUid = do
   let userId = fromMaybe "anonymous" mUid
   ignored <- liftIO $ applyConfigPatch conn userId patch
   let applied = filter (`notElem` ignored) (Map.keys (unPatch patch))
-  -- Apply valid changes to the in-memory ConfigCache immediately.
-  let validPatch = Map.filterWithKey (\k _ -> k `notElem` ignored) (unPatch patch)
-  liftIO $ atomically $ modifyTVar' cfgVar (applyPatchToConfig validPatch)
+  -- Recompute the in-memory ConfigCache from baseline + all stored
+  -- overrides, so the result is the same as after a restart.
+  liftIO $ do
+    ov <- getAllConfig conn
+    atomically $ modifyTVar' cfgVar (applyOverrides baseCfg ov)
   pure ConfigPatchResponse { cprApplied = applied, cprIgnored = ignored }
 
 handleConfigHistory :: Connection -> Maybe Int -> Handler [ConfigHistoryEntry]

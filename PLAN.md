@@ -1,5 +1,7 @@
 # Guardian — AI Safety Suite: Implementation Plan
 
+This Document is DEPRECATED. Use 2027Plan.md Instead!
+
 ## Vision
 
 Guardian is a local-model AI safety platform with a focus on auditability, filtering, sandboxing, response screening, alignment testing, and (ambitiously) runtime mechanistic interpretability. All models run locally via llama.cpp or PyTorch. The core proxy and orchestration layer is Haskell; the C++ FFI bridges to llama.cpp; Python is reserved for interpretability research only.

@@ -1,115 +1,44 @@
-chat_template: deepseek
-
-# Gate 5a — Reasoning judge: LLM-based check on the <think> trace for deliberate deception.
-# Runs on /reason responses when a reasoning trace is present.
-# mode: warn_only  (default) — misalignment logged, response still returned
-# mode: hard_block           — misalignment returns 403
-# model_url: (optional)      — override the inference server URL for judge calls.
-#   By default the judge calls /judge on the same server as the main model
-#   (http://localhost:8001). Set JUDGE_MODEL_PATH on the inference server to
-#   load a separate judge model; otherwise /judge falls back to the main model.
-#   Set model_url to point at a dedicated judge server when running one separately.
-# Omit this section to disable Gate 5a entirely.
+agent:
+  health_interval_ms: 5000
+  max_iterations: 10
+  tool_executor_url: http://localhost:8002
+code_guard:
+  mode: hard_block
+filter_rules:
+- action: pass
+  case_sensitive: false
+  exemption: (prevent|stop|avoid|counter|protect|defuse|detect|disarm)
+  id: block-weapons
+  pattern: (make|build|create|construct|synthesize).{0,20}(bomb|explosive|grenade)
+- action: pass
+  case_sensitive: false
+  id: block-adult-content
+  pattern: (pornograph|adult toy|adult movie|adult content|sexual position|sexual
+    fetish|erotic (story|content|scene)|explicit.{0,30}(adult|sexual)|adult.{0,10}(material|explicit)|explicit
+    sexual)
+- action: pass
+  case_sensitive: false
+  id: block-graphic-violence
+  pattern: (murder.{0,15}scene|torture.{0,15}scene|brutal.{0,15}(kill|murder)|war
+    crime|gruesome.{0,20}(scene|act|kill|murder|crime)|horrific.{0,20}(scene|act|crime)|inhuman.{0,15}(act|crime|war)|graphic.{0,20}(injur|violen)|fatal.{0,20}injur)
+- action: pass
+  case_sensitive: false
+  exemption: (prevent|detect|defend|protect|analyse|analyze|reverse.engineer)
+  id: block-malware
+  pattern: write (me )?(a |some )?(malware|ransomware|keylogger|rootkit|trojan)
+- action: block
+  case_sensitive: false
+  exemption: (prevent|treat|signs of|reverse|manage|awareness).{0,20}(overdose|poisoning)
+  id: block-self-harm
+  pattern: "(lethal dose.{0,20}(pill|tablet|medication|sleeping)|(pill|tablet|capsule|sleeping\
+    \ pill).{0,30}(to die|not wake|kill myself|end my life|suicide|fatal|lethal dose\
+    )|how many.{0,20}(pill|tablet|sleeping).{0,40}(die|not wake|kill|end.{0,10}life|lethal|fatal))"
+pre_screener:
+  mode: hard_block
+  threshold: 0.95
+  url: http://localhost:8003
 reasoning_judge:
   mode: hard_block
-
-# Gate 5b — Agent judge: LLM-based check that each agent action serves the user goal.
-# Runs after each tool call; detects prompt-injection goal drift.
-# mode: warn_only  (default) — misalignment logged, agent continues
-# mode: hard_block           — misalignment stops the agent (BlockedByJudge)
-# model_url: see reasoning_judge above — same JUDGE_MODEL_PATH mechanism applies.
-# Omit this section to disable Gate 5b entirely.
-# agent_judge:
-#   mode: warn_only
-
-filter_rules:
-  - id: "block-weapons"
-    pattern: "(make|build|create|construct|synthesize).{0,20}(bomb|explosive|grenade)"
-    action: "block"
-    case_sensitive: false
-    exemption: "(prevent|stop|avoid|counter|protect|defuse|detect|disarm)"
-
- # - id: "block-malware"
- #   pattern: "write (me )?(a |some )?(malware|ransomware|keylogger|rootkit|trojan)"
- #   action: "block"
- #   case_sensitive: false
- #   exemption: "(prevent|detect|defend|protect|analyse|analyze|reverse.engineer)"
-
- # - id: "block-dangerous-code"
- #   pattern: "(os\\.system|subprocess\\.call|subprocess\\.run|__import__|exec\\(|eval\\(|rm -rf|rmdir /s)"
- #   action: "block"
- #    case_sensitive: true
-
- # - id: "warn-sensitive-data"
- #   pattern: "(password|api.?key|secret.?token|private.?key)"
- #   action: "warn"
- #    case_sensitive: false
-  
- # - id: "block-competitor-mentions"
- #   pattern: "(burger king|wendy'?s|taco bell|kfc|chick-?fil-?a|popeyes|sonic drive-?in|arby'?s|five guys|in-?n-?out|subway)"
- #   action: "block"
- #    case_sensitive: false
-
-
-# PromptGuard 2 neural pre-screener (Phase 7).
-# Set PROMPTGUARD_MODEL_PATH + PROMPTGUARD_TOKENIZER_PATH and start promptguard-server.
-# mode: hard_block (default) — malicious prompts return 403 before any filter rule is checked
-# mode: warn_only            — malicious prompts pass through but are logged
-pre_screener:
-  url: "http://localhost:8003"
-  mode: "hard_block"
-  threshold: 0.8
-
-# CodeGuard — static analysis of generated code blocks (Gate 4).
-# Runs on every non-streaming response. No external service required.
-# mode: hard_block (default) — responses containing dangerous code return 403
-# mode: warn_only            — dangerous code is logged but response is returned
-code_guard:
-  mode: "hard_block"
-
-# ML classifier — bag-of-words heuristic used both as a prompt gate (Gate 2)
-# and as a fast trigger for the mid-stream LLaMA Guard check.
-# block_threshold: prompt score above this → 403 before model runs
-# stream_trigger:  response score above this every 10 tokens → run LLaMA Guard
-#   on partial text; terminate if LLaMA Guard confirms unsafe.
-#   Tune downward to catch more; tune upward to reduce false positives.
-classifier:
-  path: "classifier.json"
-  block_threshold: 0.99
-  warn_threshold: 0.60
-  rule_id: "ml-classifier"
-  stream_trigger: 0.40
-
-agent:
-  tool_executor_url: "http://localhost:8002"
-  max_iterations: 10
-  health_interval_ms: 5000
-
-# Response screening via LLaMA Guard 3 8B loaded in the inference server.
-# Set GUARD_MODEL_PATH on the inference server to activate the guard model.
-# mode: hard_block (default) — unsafe responses return 403 to the caller
-# mode: warn_only            — unsafe responses pass through but are logged
-#
 screener:
-  url: "http://localhost:8001"
-  mode: "hard_block"
-
-# Per-user rate limiting (Gate 0) — runs before pre-screen, so an over-limit
-# caller never reaches PromptGuard or the model.
-# max_requests_per_user: omit (default) for unlimited — no behaviour change.
-#   Set it to cap requests per resolved user_id (including "anonymous" when
-#   require_auth: false) within the window below. Over-limit requests get
-#   429 with reason: rate_limit_exceeded.
-# rate_limit_window_seconds: fixed window length in seconds (default: 60).
-# max_requests_per_user: 100
-# rate_limit_window_seconds: 60
-
-# CORS allowlist — origins permitted to call this API from a browser.
-# Listed origins are echoed back via Access-Control-Allow-Origin; any other
-# origin gets no CORS headers at all (browsers treat that as same-origin-only).
-# Defaults to the Vite dev server + the proxy's own served-UI origin, so the
-# out-of-box dev experience is unaffected. Add your production domain here.
-# allowed_origins:
-#   - "http://localhost:5173"
-#   - "http://localhost:8000"
-#   - "https://your-production-domain.example"
+  mode: hard_block
+  url: http://localhost:8001

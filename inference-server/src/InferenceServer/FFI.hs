@@ -14,6 +14,11 @@ module InferenceServer.FFI
   , c_guardian_session_new
   , c_guardian_session_complete
   , c_guardian_session_free
+  , c_guardian_generate
+  , c_guardian_generate_stream
+  , c_guardian_session_generate
+  , c_guardian_model_meta
+  , c_guardian_model_bos_text
   ) where
 
 import           Foreign.C.String (CString)
@@ -84,3 +89,36 @@ foreign import ccall unsafe "guardian_session_complete"
 -- | Free a session and its llama_context.
 foreign import ccall unsafe "guardian_session_free"
   c_guardian_session_free :: Ptr GuardianSession -> IO ()
+
+-- ---------------------------------------------------------------------------
+-- Generation with stop sequences (see guardian_llama.h)
+-- ---------------------------------------------------------------------------
+
+-- | model, prompt, max_tokens, temperature, stops, n_stops, add_special.
+-- Returns a malloc'd string (free with c_guardian_free_string) or NULL.
+foreign import ccall safe "guardian_generate"
+  c_guardian_generate
+    :: Ptr GuardianModel -> CString -> CInt -> CFloat
+    -> Ptr CString -> CInt -> CInt -> IO CString
+
+-- | Streaming form; the callback only ever receives whole UTF-8 characters
+-- and never part of a stop string. Returns 0 on success, -1 on error.
+foreign import ccall safe "guardian_generate_stream"
+  c_guardian_generate_stream
+    :: Ptr GuardianModel -> CString -> CInt -> CFloat
+    -> Ptr CString -> CInt -> CInt
+    -> FunPtr CTokenCallback -> Ptr () -> IO CInt
+
+-- | Session form; reuses the longest matching KV-cache prefix.
+foreign import ccall safe "guardian_session_generate"
+  c_guardian_session_generate
+    :: Ptr GuardianSession -> CString -> CInt -> CFloat
+    -> Ptr CString -> CInt -> CInt -> IO CString
+
+-- | Read a GGUF metadata string; NULL when the key is absent.
+foreign import ccall unsafe "guardian_model_meta"
+  c_guardian_model_meta :: Ptr GuardianModel -> CString -> IO CString
+
+-- | Text of the model's BOS token; NULL when it has none.
+foreign import ccall unsafe "guardian_model_bos_text"
+  c_guardian_model_bos_text :: Ptr GuardianModel -> IO CString

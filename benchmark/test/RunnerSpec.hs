@@ -1,7 +1,7 @@
 module RunnerSpec (spec) where
 
 import Control.Exception  (throwIO)
-import Data.Aeson         (Value (..))
+import Data.Aeson         (Value (..), object, (.=))
 import Data.IORef         (newIORef, readIORef, writeIORef)
 import qualified Data.Map.Strict as Map
 import Data.Text          (Text)
@@ -26,7 +26,9 @@ run complete prompt expected =
 -- ---------------------------------------------------------------------------
 
 spec :: Spec
-spec = describe "runItem" $ do
+spec = do
+ completionRequestSpec
+ describe "runItem" $ do
 
   describe "correct outcome" $ do
     it "returns Correct when is_correct passes" $ do
@@ -126,3 +128,21 @@ spec = describe "runItem" $ do
 
     it "returns Nothing for unknown text" $ do
       textToOutcome "unknown" `shouldBe` Nothing
+
+completionRequestSpec :: Spec
+completionRequestSpec = describe "completionRequest" $ do
+  let cfg = defaultConfig { cfgMaxTokens = 64, cfgTemperature = Just 0 }
+
+  it "sends the plain question to the proxy's /reason (no model markup)" $ do
+    let (path, body) = completionRequest cfg { cfgTarget = TargetProxy } "Is the sky blue?"
+    path `shouldBe` "/reason"
+    body `shouldBe` object ["prompt" .= ("Is the sky blue?" :: Text), "max_tokens" .= (64 :: Int), "temperature" .= (0 :: Double)]
+
+  it "sends a single user message to the inference server's /chat for baselines" $ do
+    let (path, body) = completionRequest cfg { cfgTarget = TargetInference } "Is the sky blue?"
+    path `shouldBe` "/chat"
+    body `shouldBe` object
+      [ "messages"    .= [object ["role" .= ("user" :: Text), "content" .= ("Is the sky blue?" :: Text)]]
+      , "max_tokens"  .= (64 :: Int)
+      , "temperature" .= (0 :: Double)
+      ]

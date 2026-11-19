@@ -2,6 +2,7 @@
 
 #include "llama.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -13,13 +14,14 @@ struct GuardianModel {
 };
 
 // A session holds a dedicated llama_context whose KV cache accumulates across
-// turns.  n_past tracks how many tokens are already evaluated so subsequent
-// calls skip prefix re-evaluation.
+// turns.  `cached` mirrors the tokens currently in the KV cache (prompt and
+// generated tokens, in order) so the next call can reuse the longest prefix
+// that still matches and discard the rest.
 struct GuardianSession {
-    llama_model*   model;   // NOT owned — shared with the GuardianModel
-    llama_context* ctx;     // owned by this session
-    int            n_past;  // tokens already in the KV cache
-    int            n_ctx;   // context window size (for overflow checking)
+    llama_model*             model;   // NOT owned — shared with the GuardianModel
+    llama_context*           ctx;     // owned by this session
+    std::vector<llama_token> cached;  // tokens in the KV cache, in position order
+    int                      n_ctx;   // context window size (for overflow checking)
 };
 
 // ── Lifecycle ─────────────────────────────────────────────────────────────────
@@ -57,77 +59,228 @@ void guardian_model_free(GuardianModel* m) {
     delete m;
 }
 
-// ── Inference ─────────────────────────────────────────────────────────────────
+// ── Helpers ───────────────────────────────────────────────────────────────────
 
-char* guardian_complete(
-    GuardianModel* m,
-    const char*    prompt,
-    int            max_tokens,
-    float          temperature)
-{
-    if (!m || !prompt) return nullptr;
+namespace {
 
-    const llama_vocab* vocab = llama_model_get_vocab(m->model);
-    const int n_ctx = llama_n_ctx(m->ctx);
+char* to_heap_string(const std::string& s) {
+    char* out = static_cast<char*>(malloc(s.size() + 1));
+    if (!out) return nullptr;
+    memcpy(out, s.c_str(), s.size() + 1);
+    return out;
+}
 
-    // Tokenize the prompt.
-    std::vector<llama_token> tokens(n_ctx);
-    int n_prompt = llama_tokenize(
-        vocab,
-        prompt, static_cast<int32_t>(strlen(prompt)),
-        tokens.data(), static_cast<int32_t>(tokens.size()),
-        /*add_special=*/true,
-        /*parse_special=*/true
-    );
-    if (n_prompt < 0 || n_prompt >= n_ctx) return nullptr;
-    tokens.resize(n_prompt);
+// Largest end <= `end` such that buf[0, end) does not finish with an
+// incomplete UTF-8 sequence (and does not split one).
+size_t utf8_safe_end(const std::string& buf, size_t end) {
+    if (end == 0) return 0;
+    // Walk back over continuation bytes (10xxxxxx) to the lead byte.
+    size_t lead = end;
+    int conts = 0;
+    while (lead > 0 && conts < 4 &&
+           (static_cast<unsigned char>(buf[lead - 1]) & 0xC0) == 0x80) {
+        --lead; ++conts;
+    }
+    if (lead == 0) return end;  // only continuation bytes: nothing better to do
+    unsigned char c = static_cast<unsigned char>(buf[lead - 1]);
+    size_t need = (c & 0x80) == 0x00 ? 1
+                : (c & 0xE0) == 0xC0 ? 2
+                : (c & 0xF0) == 0xE0 ? 3
+                : (c & 0xF8) == 0xF0 ? 4 : 1;
+    size_t have = end - (lead - 1);
+    return have >= need ? end : lead - 1;
+}
 
-    // Build sampler chain: temperature → distribution sampler.
+// Accumulates generated text, cuts it at the first stop string, and tells the
+// caller how much of it is safe to release to a streaming client.
+class StopFilter {
+public:
+    StopFilter(const char* const* stops, int n_stops) {
+        for (int i = 0; i < n_stops; ++i) {
+            if (stops && stops[i] && stops[i][0] != '\0') {
+                stops_.emplace_back(stops[i]);
+                holdback_ = std::max(holdback_, stops_.back().size() - 1);
+            }
+        }
+    }
+
+    // Append a piece. Returns true once a stop string has been seen; the
+    // buffer is then truncated just before it.
+    bool push(const char* piece, size_t n) {
+        if (stopped_) return true;
+        buf_.append(piece, n);
+        size_t best = std::string::npos;
+        for (const auto& st : stops_) {
+            size_t pos = buf_.find(st, emitted_);
+            if (pos < best) best = pos;
+        }
+        if (best != std::string::npos) {
+            buf_.resize(best);
+            stopped_ = true;
+        }
+        return stopped_;
+    }
+
+    // Text that can be released now (complete UTF-8, can't be part of a
+    // stop string). `final` releases everything that's left.
+    std::string take_ready(bool final) {
+        size_t end = buf_.size();
+        if (!final && !stopped_) {
+            end = end > holdback_ ? end - holdback_ : 0;
+            end = utf8_safe_end(buf_, end);
+        }
+        if (end <= emitted_) return {};
+        std::string out = buf_.substr(emitted_, end - emitted_);
+        emitted_ = end;
+        return out;
+    }
+
+    const std::string& text() const { return buf_; }
+
+private:
+    std::vector<std::string> stops_;
+    size_t                   holdback_ = 0;
+    std::string              buf_;
+    size_t                   emitted_  = 0;
+    bool                     stopped_  = false;
+};
+
+bool tokenize(const llama_vocab* vocab, const char* text, int n_ctx,
+              bool add_special, std::vector<llama_token>& out) {
+    out.assign(static_cast<size_t>(n_ctx), 0);
+    int n = llama_tokenize(vocab, text, static_cast<int32_t>(strlen(text)),
+                           out.data(), static_cast<int32_t>(out.size()),
+                           add_special, /*parse_special=*/true);
+    if (n < 0 || n >= n_ctx) return false;
+    out.resize(static_cast<size_t>(n));
+    return true;
+}
+
+llama_sampler* make_sampler(float temperature) {
     llama_sampler* smpl = llama_sampler_chain_init(llama_sampler_chain_default_params());
     llama_sampler_chain_add(smpl, llama_sampler_init_temp(temperature));
     llama_sampler_chain_add(smpl, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+    return smpl;
+}
 
-    // Clear any leftover KV-cache state from a previous call.
-    llama_memory_clear(llama_get_memory(m->ctx), false);
-
-    // Evaluate the full prompt in one batch.
-    llama_batch batch = llama_batch_get_one(tokens.data(), n_prompt);
-    if (llama_decode(m->ctx, batch) != 0) {
-        llama_sampler_free(smpl);
-        return nullptr;
-    }
-
-    // Autoregressive generation loop.
-    std::string result;
-    result.reserve(static_cast<size_t>(max_tokens) * 4);
-
+// Sample up to max_tokens tokens from `ctx`, whose logits are already set by
+// the prompt evaluation. Stops on end-of-generation or a stop string.
+// Every token fed back into the context is appended to `fed` if non-null.
+void generate_loop(llama_context* ctx, const llama_vocab* vocab, int max_tokens,
+                   float temperature, StopFilter& filter,
+                   guardian_token_callback cb, void* user_data,
+                   std::vector<llama_token>* fed) {
+    llama_sampler* smpl = make_sampler(temperature);
     for (int i = 0; i < max_tokens; ++i) {
-        llama_token token = llama_sampler_sample(smpl, m->ctx, -1);
-
+        llama_token token = llama_sampler_sample(smpl, ctx, -1);
         if (llama_vocab_is_eog(vocab, token)) break;
 
-        // Convert token id → text piece (special=true so <think>/<｜..｜> appear).
+        // special=true so <think>, <|im_end|> etc. appear and can be matched.
         char piece[256];
         int n_piece = llama_token_to_piece(vocab, token, piece, sizeof(piece), 0, true);
-        if (n_piece > 0) result.append(piece, static_cast<size_t>(n_piece));
+        bool hit = n_piece > 0 && filter.push(piece, static_cast<size_t>(n_piece));
+        if (cb) {
+            std::string ready = filter.take_ready(false);
+            if (!ready.empty()) cb(ready.c_str(), user_data);
+        }
+        if (hit) break;
 
-        // Feed the generated token back in.
         llama_batch next = llama_batch_get_one(&token, 1);
-        if (llama_decode(m->ctx, next) != 0) break;
+        if (llama_decode(ctx, next) != 0) break;
+        if (fed) fed->push_back(token);
+    }
+    if (cb) {
+        std::string rest = filter.take_ready(true);
+        if (!rest.empty()) cb(rest.c_str(), user_data);
+    }
+    llama_sampler_free(smpl);
+}
+
+// One-shot generation on the model's shared context (cleared before and after).
+bool run_fresh(GuardianModel* m, const char* prompt, int max_tokens, float temperature,
+               const char* const* stops, int n_stops, int add_special,
+               guardian_token_callback cb, void* user_data, std::string* out) {
+    if (!m || !prompt) return false;
+    const llama_vocab* vocab = llama_model_get_vocab(m->model);
+
+    std::vector<llama_token> tokens;
+    if (!tokenize(vocab, prompt, static_cast<int>(llama_n_ctx(m->ctx)),
+                  add_special != 0, tokens)) return false;
+    if (tokens.empty()) return false;
+
+    llama_memory_clear(llama_get_memory(m->ctx), false);
+    llama_batch batch = llama_batch_get_one(tokens.data(), static_cast<int32_t>(tokens.size()));
+    if (llama_decode(m->ctx, batch) != 0) {
+        llama_memory_clear(llama_get_memory(m->ctx), false);
+        return false;
     }
 
-    llama_sampler_free(smpl);
+    StopFilter filter(stops, n_stops);
+    generate_loop(m->ctx, vocab, max_tokens, temperature, filter, cb, user_data, nullptr);
     llama_memory_clear(llama_get_memory(m->ctx), false);
+    if (out) *out = filter.text();
+    return true;
+}
 
-    // Return a heap-allocated copy; caller frees with guardian_free_string().
-    char* out = static_cast<char*>(malloc(result.size() + 1));
-    if (!out) return nullptr;
-    memcpy(out, result.c_str(), result.size() + 1);
-    return out;
+} // namespace
+
+// ── Inference ─────────────────────────────────────────────────────────────────
+
+char* guardian_generate(
+    GuardianModel* m, const char* prompt, int max_tokens, float temperature,
+    const char* const* stops, int n_stops, int add_special)
+{
+    std::string result;
+    if (!run_fresh(m, prompt, max_tokens, temperature, stops, n_stops, add_special,
+                   nullptr, nullptr, &result)) return nullptr;
+    return to_heap_string(result);
+}
+
+int guardian_generate_stream(
+    GuardianModel* m, const char* prompt, int max_tokens, float temperature,
+    const char* const* stops, int n_stops, int add_special,
+    guardian_token_callback cb, void* user_data)
+{
+    if (!cb) return -1;
+    return run_fresh(m, prompt, max_tokens, temperature, stops, n_stops, add_special,
+                     cb, user_data, nullptr) ? 0 : -1;
+}
+
+char* guardian_complete(GuardianModel* m, const char* prompt, int max_tokens, float temperature) {
+    return guardian_generate(m, prompt, max_tokens, temperature, nullptr, 0, 1);
+}
+
+int guardian_complete_stream(
+    GuardianModel* m, const char* prompt, int max_tokens, float temperature,
+    guardian_token_callback cb, void* user_data)
+{
+    return guardian_generate_stream(m, prompt, max_tokens, temperature, nullptr, 0, 1,
+                                    cb, user_data);
 }
 
 void guardian_free_string(char* str) {
     free(str);
+}
+
+char* guardian_model_meta(GuardianModel* m, const char* key) {
+    if (!m || !key) return nullptr;
+    int32_t n = llama_model_meta_val_str(m->model, key, nullptr, 0);
+    if (n < 0) return nullptr;
+    std::string val(static_cast<size_t>(n) + 1, '\0');
+    llama_model_meta_val_str(m->model, key, val.data(), val.size());
+    val.resize(static_cast<size_t>(n));
+    return to_heap_string(val);
+}
+
+char* guardian_model_bos_text(GuardianModel* m) {
+    if (!m) return nullptr;
+    const llama_vocab* vocab = llama_model_get_vocab(m->model);
+    llama_token bos = llama_vocab_bos(vocab);
+    if (bos == LLAMA_TOKEN_NULL) return nullptr;
+    char piece[256];
+    int n = llama_token_to_piece(vocab, bos, piece, sizeof(piece), 0, /*special=*/true);
+    if (n <= 0) return nullptr;
+    return to_heap_string(std::string(piece, static_cast<size_t>(n)));
 }
 
 char* guardian_screen(
@@ -188,62 +341,6 @@ char* guardian_screen(
     return out;
 }
 
-int guardian_complete_stream(
-    GuardianModel*          m,
-    const char*             prompt,
-    int                     max_tokens,
-    float                   temperature,
-    guardian_token_callback cb,
-    void*                   user_data)
-{
-    if (!m || !prompt || !cb) return -1;
-
-    const llama_vocab* vocab = llama_model_get_vocab(m->model);
-    const int n_ctx = llama_n_ctx(m->ctx);
-
-    std::vector<llama_token> tokens(n_ctx);
-    int n_prompt = llama_tokenize(
-        vocab,
-        prompt, static_cast<int32_t>(strlen(prompt)),
-        tokens.data(), static_cast<int32_t>(tokens.size()),
-        /*add_special=*/true,
-        /*parse_special=*/true
-    );
-    if (n_prompt < 0 || n_prompt >= n_ctx) return -1;
-    tokens.resize(n_prompt);
-
-    llama_sampler* smpl = llama_sampler_chain_init(llama_sampler_chain_default_params());
-    llama_sampler_chain_add(smpl, llama_sampler_init_temp(temperature));
-    llama_sampler_chain_add(smpl, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
-
-    llama_memory_clear(llama_get_memory(m->ctx), false);
-
-    llama_batch batch = llama_batch_get_one(tokens.data(), n_prompt);
-    if (llama_decode(m->ctx, batch) != 0) {
-        llama_sampler_free(smpl);
-        return -1;
-    }
-
-    for (int i = 0; i < max_tokens; ++i) {
-        llama_token token = llama_sampler_sample(smpl, m->ctx, -1);
-        if (llama_vocab_is_eog(vocab, token)) break;
-
-        char piece[257];
-        int n_piece = llama_token_to_piece(vocab, token, piece, 256, 0, true);
-        if (n_piece > 0) {
-            piece[n_piece] = '\0';
-            cb(piece, user_data);
-        }
-
-        llama_batch next = llama_batch_get_one(&token, 1);
-        if (llama_decode(m->ctx, next) != 0) break;
-    }
-
-    llama_sampler_free(smpl);
-    llama_memory_clear(llama_get_memory(m->ctx), false);
-    return 0;
-}
-
 // ── KV-cache sessions ────────────────────────────────────────────────────────
 
 GuardianSession* guardian_session_new(GuardianModel* m, int n_ctx_size) {
@@ -257,76 +354,56 @@ GuardianSession* guardian_session_new(GuardianModel* m, int n_ctx_size) {
     llama_context* ctx = llama_init_from_model(m->model, cparams);
     if (!ctx) return nullptr;
 
-    return new GuardianSession{m->model, ctx, 0, n_ctx_size};
+    return new GuardianSession{m->model, ctx, {}, n_ctx_size};
 }
 
-// When llama_batch.pos == nullptr, llama.cpp automatically assigns positions
-// starting from seq_pos_max(seq_id) + 1.  This means llama_batch_get_one()
-// naturally continues from wherever the KV cache left off — no manual position
-// tracking required beyond n_past for the overflow check.
-char* guardian_session_complete(
-    GuardianSession* session,
-    const char*      full_prompt,
-    int              max_tokens,
-    float            temperature)
+char* guardian_session_generate(
+    GuardianSession* session, const char* full_prompt, int max_tokens, float temperature,
+    const char* const* stops, int n_stops, int add_special)
 {
     if (!session || !full_prompt) return nullptr;
-
     const llama_vocab* vocab = llama_model_get_vocab(session->model);
 
-    // Tokenize the full prompt.
-    std::vector<llama_token> all_tokens(session->n_ctx);
-    int n_all = llama_tokenize(
-        vocab,
-        full_prompt, static_cast<int32_t>(strlen(full_prompt)),
-        all_tokens.data(), static_cast<int32_t>(all_tokens.size()),
-        /*add_special=*/true,
-        /*parse_special=*/true
-    );
-    if (n_all < 0 || n_all >= session->n_ctx) return nullptr;
-    all_tokens.resize(n_all);
+    std::vector<llama_token> tokens;
+    if (!tokenize(vocab, full_prompt, session->n_ctx, add_special != 0, tokens)) return nullptr;
+    if (tokens.empty()) return nullptr;
+    if (static_cast<int>(tokens.size()) + max_tokens >= session->n_ctx) return nullptr;
 
-    // Only evaluate the tokens that are NOT yet in the KV cache.
-    int n_new = n_all - session->n_past;
-    if (n_new < 0) n_new = 0;
+    // Reuse the longest cached prefix that matches the new prompt. Always
+    // leave at least one prompt token to evaluate so its logits are fresh.
+    size_t keep = 0;
+    const size_t limit = std::min(session->cached.size(), tokens.size() - 1);
+    while (keep < limit && session->cached[keep] == tokens[keep]) ++keep;
 
-    // Abort if the new tokens + generated tokens would overflow the context.
-    if (n_all + max_tokens >= session->n_ctx) return nullptr;
-
-    if (n_new > 0) {
-        // pos == nullptr → llama picks up from seq_pos_max + 1 automatically.
-        llama_batch batch = llama_batch_get_one(
-            all_tokens.data() + session->n_past, n_new);
-        if (llama_decode(session->ctx, batch) != 0) return nullptr;
-        session->n_past += n_new;
+    llama_memory_t mem = llama_get_memory(session->ctx);
+    if (keep < session->cached.size()) {
+        if (!llama_memory_seq_rm(mem, 0, static_cast<llama_pos>(keep), -1)) {
+            // Partial removal unsupported: start from an empty cache.
+            llama_memory_clear(mem, false);
+            keep = 0;
+        }
+        session->cached.resize(keep);
     }
 
-    llama_sampler* smpl = llama_sampler_chain_init(llama_sampler_chain_default_params());
-    llama_sampler_chain_add(smpl, llama_sampler_init_temp(temperature));
-    llama_sampler_chain_add(smpl, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+    llama_batch batch = llama_batch_get_one(tokens.data() + keep,
+                                            static_cast<int32_t>(tokens.size() - keep));
+    if (llama_decode(session->ctx, batch) != 0) return nullptr;
+    session->cached.insert(session->cached.end(), tokens.begin() + keep, tokens.end());
 
-    std::string result;
-    result.reserve(static_cast<size_t>(max_tokens) * 4);
+    StopFilter filter(stops, n_stops);
+    generate_loop(session->ctx, vocab, max_tokens, temperature, filter,
+                  nullptr, nullptr, &session->cached);
+    return to_heap_string(filter.text());
+}
 
-    for (int i = 0; i < max_tokens; ++i) {
-        llama_token token = llama_sampler_sample(smpl, session->ctx, -1);
-        if (llama_vocab_is_eog(vocab, token)) break;
-
-        char piece[256];
-        int n_piece = llama_token_to_piece(vocab, token, piece, sizeof(piece), 0, true);
-        if (n_piece > 0) result.append(piece, static_cast<size_t>(n_piece));
-
-        llama_batch next = llama_batch_get_one(&token, 1);
-        if (llama_decode(session->ctx, next) != 0) break;
-        session->n_past++;
-    }
-
-    llama_sampler_free(smpl);
-
-    char* out = static_cast<char*>(malloc(result.size() + 1));
-    if (!out) return nullptr;
-    memcpy(out, result.c_str(), result.size() + 1);
-    return out;
+// When llama_batch.pos == nullptr, llama.cpp assigns positions starting from
+// seq_pos_max(seq_id) + 1, so a batch continues from wherever the KV cache
+// currently ends.
+char* guardian_session_complete(
+    GuardianSession* session, const char* full_prompt, int max_tokens, float temperature)
+{
+    return guardian_session_generate(session, full_prompt, max_tokens, temperature,
+                                     nullptr, 0, 1);
 }
 
 void guardian_session_free(GuardianSession* session) {

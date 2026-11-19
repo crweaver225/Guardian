@@ -1,6 +1,14 @@
 module AdminSpec (spec) where
 
 import           Data.Aeson                        (decode, encode)
+import qualified Data.ByteString.Lazy              as LBS
+import           Data.Map.Strict                   (Map)
+import qualified Data.Map.Strict                   as Map
+import           Data.Text                         (Text)
+import           Network.HTTP.Client               (Manager)
+import           Network.Wai                       (Application, defaultRequest,
+                                                    requestHeaders, requestMethod)
+import qualified Network.Wai.Test                  as WT
 import           Network.HTTP.Client               (defaultManagerSettings, newManager)
 import           Network.HTTP.Types                (hContentType, status200, status400)
 import           Network.Wai.Test                  (simpleBody, simpleStatus)
@@ -48,6 +56,7 @@ spec = do
   filterRuleJsonSpec
   writeRulesSpec
   adminApiSpec
+  adminConfigSpec
 
 -- ---------------------------------------------------------------------------
 -- FilterRule JSON round-trip
@@ -128,7 +137,6 @@ adminApiSpec = describe "Admin API" $ do
           , cfgScreener              = Nothing
           , cfgPreScreener           = Nothing
           , cfgCodeGuard             = Nothing
-          , cfgChatTemplate          = Nothing
           , cfgReasoningJudge        = Nothing
           , cfgAgentJudge            = Nothing
           , cfgDefaultSystemPrompt   = Nothing
@@ -164,3 +172,96 @@ adminApiSpec = describe "Admin API" $ do
     it "POST /admin/rules with invalid JSON returns 400" $
       request "POST" "/admin/rules" [(hContentType, "application/json")] "not-json"
         `shouldRespondWith` 400
+
+-- ---------------------------------------------------------------------------
+-- PATCH / GET /admin/config — runtime gate toggles
+-- ---------------------------------------------------------------------------
+
+-- | A config with no gate sections, as if config.yaml omitted them all.
+bareConfig :: Config
+bareConfig = Config
+  { cfgPort                = 8000
+  , cfgModelServer         = "http://127.0.0.1:19999"
+  , cfgDbPath              = ":memory:"
+  , cfgConfigPath          = "/dev/null"
+  , cfgFilterRules         = []
+  , cfgClassifier          = Nothing
+  , cfgToolExecutorUrl     = Nothing
+  , cfgMaxAgentIter        = 10
+  , cfgHealthIntervalMs    = 60000
+  , cfgScreener            = Nothing
+  , cfgPreScreener         = Nothing
+  , cfgCodeGuard           = Nothing
+  , cfgReasoningJudge      = Nothing
+  , cfgAgentJudge          = Nothing
+  , cfgDefaultSystemPrompt = Nothing
+  , cfgRequireAuth         = False
+  , cfgMaxRequestsPerUser  = Nothing
+  , cfgRateLimitWindowSeconds = 60
+  , cfgAllowedOrigins      = ["http://localhost:5173", "http://localhost:8000"]
+  }
+
+newApp :: Manager -> IO (Application, IO Application)
+newApp mgr = do
+  conn <- initDb ":memory:"
+  app  <- makeApp bareConfig conn mgr Nothing Nothing
+  -- second action simulates a proxy restart against the same database
+  pure (app, makeApp bareConfig conn mgr Nothing Nothing)
+
+patchConfig :: Application -> [(Text, Text)] -> IO WT.SResponse
+patchConfig app kvs = WT.runSession (WT.srequest (WT.SRequest req body)) app
+  where
+    body = encode (Map.fromList kvs)
+    req  = WT.setPath defaultRequest
+             { requestMethod  = "PATCH"
+             , requestHeaders = [(hContentType, "application/json")]
+             } "/admin/config"
+
+getConfig :: Application -> IO (Map Text Text)
+getConfig app = do
+  resp <- WT.runSession (WT.request (WT.setPath defaultRequest "/admin/config")) app
+  maybe (fail ("bad /admin/config body: " <> show (simpleBody resp))) pure
+        (decode (simpleBody resp))
+
+adminConfigSpec :: Spec
+adminConfigSpec = describe "Admin config API" $ do
+  mgr <- runIO (newManager defaultManagerSettings)
+
+  it "GET /admin/config reports the effective state of every gate" $ do
+    (app, _) <- newApp mgr
+    st <- getConfig app
+    Map.lookup "agent_judge.enabled" st `shouldBe` Just "false"
+    Map.lookup "screener.enabled"    st `shouldBe` Just "false"
+    Map.lookup "code_guard.mode"     st `shouldBe` Just "hard_block"
+
+  it "a gate switched off can be switched back on" $ do
+    (app, _) <- newApp mgr
+    _  <- patchConfig app [("code_guard.enabled", "true")]
+    _  <- patchConfig app [("code_guard.enabled", "false")]
+    off <- getConfig app
+    Map.lookup "code_guard.enabled" off `shouldBe` Just "false"
+    _  <- patchConfig app [("code_guard.enabled", "true")]
+    on <- getConfig app
+    Map.lookup "code_guard.enabled" on `shouldBe` Just "true"
+
+  it "can enable a gate that has no config.yaml section" $ do
+    (app, _) <- newApp mgr
+    resp <- patchConfig app [("agent_judge.enabled", "true"), ("agent_judge.mode", "hard_block")]
+    simpleStatus resp `shouldBe` status200
+    st <- getConfig app
+    Map.lookup "agent_judge.enabled" st `shouldBe` Just "true"
+    Map.lookup "agent_judge.mode"    st `shouldBe` Just "hard_block"
+
+  it "reports invalid values as ignored" $ do
+    (app, _) <- newApp mgr
+    resp <- patchConfig app [("screener.enabled", "maybe")]
+    let body = decode (simpleBody resp) :: Maybe (Map Text [Text])
+    (body >>= Map.lookup "ignored") `shouldBe` Just ["screener.enabled"]
+
+  it "saved gate changes survive a restart" $ do
+    (app, restart) <- newApp mgr
+    _    <- patchConfig app [("pre_screener.enabled", "true"), ("pre_screener.mode", "warn_only")]
+    app2 <- restart
+    st   <- getConfig app2
+    Map.lookup "pre_screener.enabled" st `shouldBe` Just "true"
+    Map.lookup "pre_screener.mode"    st `shouldBe` Just "warn_only"

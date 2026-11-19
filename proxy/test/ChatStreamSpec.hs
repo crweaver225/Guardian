@@ -20,7 +20,7 @@ import qualified Proxy.CodeGuard                   as CG
 import           Proxy.Config                      (Config (..))
 import           Proxy.Server                      (makeApp)
 import           Proxy.Types                       (AuditRecord (..), ChatMessage (..),
-                                                     ChatRole (..), ChatTemplate (..),
+                                                     ChatRole (..),
                                                      StreamToken (..))
 
 -- ---------------------------------------------------------------------------
@@ -41,7 +41,6 @@ baseConfig = Config
   , cfgScreener            = Nothing
   , cfgPreScreener         = Nothing
   , cfgCodeGuard           = Nothing
-  , cfgChatTemplate        = Just DeepSeekR1
   , cfgReasoningJudge      = Nothing
   , cfgAgentJudge          = Nothing
   , cfgDefaultSystemPrompt = Nothing
@@ -50,9 +49,6 @@ baseConfig = Config
   , cfgRateLimitWindowSeconds = 60
   , cfgAllowedOrigins      = ["http://localhost:5173", "http://localhost:8000"]
   }
-
-noTemplateConfig :: Config
-noTemplateConfig = baseConfig { cfgChatTemplate = Nothing }
 
 -- | POST body helpers
 chatBody :: [ChatMessage] -> LBSC.ByteString
@@ -79,18 +75,6 @@ sectionText section body =
 spec :: Spec
 spec = describe "POST /chat/stream" $ do
   mgr <- runIO (newManager defaultManagerSettings)
-
-  -- -----------------------------------------------------------------
-  -- No chat_template configured
-  -- -----------------------------------------------------------------
-  describe "501 when chat_template is not configured" $ do
-    conn <- runIO (initDb ":memory:")
-    with (makeApp noTemplateConfig conn mgr Nothing Nothing) $ do
-      it "returns 501 when chat_template is not set in config" $
-        request "POST" "/chat/stream"
-          [("Content-Type", "application/json")]
-          (chatBody [ChatMessage RoleUser "hello"])
-          `shouldRespondWith` 501
 
   -- -----------------------------------------------------------------
   -- Input validation (delegated through resolveChatTurn, same as /chat)
@@ -232,14 +216,13 @@ spec = describe "POST /chat/stream" $ do
       Warp.runSettingsSocket Warp.defaultSettings rSock $ \_ respond ->
         respond $ responseLBS status200
           [(hContentType, "application/json")]
-          -- The closing "</think>" tag is deliberately split across two
-          -- NDJSON lines ("</thi" + "nk>") to exercise the holdback buffer.
+          -- The inference server's /chat/stream labels each frame with its
+          -- section (it strips the <think> tags itself).
           (LBSC.concat
-            [ "{\"token\":\"reasoning par\",\"done\":false}\n"
-            , "{\"token\":\"t one \",\"done\":false}\n"
-            , "{\"token\":\"</thi\",\"done\":false}\n"
-            , "{\"token\":\"nk>final answ\",\"done\":false}\n"
-            , "{\"token\":\"er\",\"done\":false}\n"
+            [ "{\"token\":\"reasoning par\",\"done\":false,\"section\":\"reasoning\"}\n"
+            , "{\"token\":\"t one \",\"done\":false,\"section\":\"reasoning\"}\n"
+            , "{\"token\":\"final answ\",\"done\":false,\"section\":\"answer\"}\n"
+            , "{\"token\":\"er\",\"done\":false,\"section\":\"answer\"}\n"
             , "{\"token\":\"\",\"done\":true}\n"
             ])
     runIO $ threadDelay 20000
@@ -248,7 +231,7 @@ spec = describe "POST /chat/stream" $ do
     rConn <- runIO (initDb ":memory:")
     with (makeApp baseConfig { cfgModelServer = rUrl } rConn mgr Nothing Nothing) $ do
 
-      it "tags pre-</think> content as reasoning and post-</think> content as answer" $ do
+      it "relays reasoning and answer sections from the inference server" $ do
         resp <- request "POST" "/chat/stream"
                   [("Content-Type", "application/json")]
                   (encode (object [ "messages"          .= [ChatMessage RoleUser "think it through"]
@@ -267,3 +250,10 @@ spec = describe "POST /chat/stream" $ do
                                   ]))
         let allContent = T.concat (map tokenContent (parseTokens (simpleBody resp)))
         liftIO $ ("</think>" `T.isInfixOf` allContent) `shouldBe` False
+
+      it "does not stream reasoning to a client that didn't ask for it" $ do
+        resp <- request "POST" "/chat/stream"
+                  [("Content-Type", "application/json")]
+                  (chatBody [ChatMessage RoleUser "think it through"])
+        let allContent = T.concat (map tokenContent (parseTokens (simpleBody resp)))
+        liftIO $ allContent `shouldBe` "final answer"

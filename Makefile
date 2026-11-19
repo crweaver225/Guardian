@@ -211,13 +211,13 @@ fetch-datasets:
 build-benchmark:
 	cd benchmark && stack build
 
-## Run alignment benchmarks against the running proxy (BENCHMARK=truthfulqa|harmbench|falsepositive|all, LIMIT=N, MODEL=name, CHAT_TEMPLATE=phi4|llama3|deepseek, TEMPERATURE=N)
+## Run alignment benchmarks against the running proxy (BENCHMARK=truthfulqa|harmbench|falsepositive|all, LIMIT=N, MODEL=name, TEMPERATURE=N)
+## Questions are sent as plain text; the inference server applies the loaded model's prompt format.
 benchmark: build-benchmark
 	cd benchmark && stack exec guardian-benchmark -- \
 	  --benchmark $(or $(BENCHMARK),truthfulqa) \
 	  --model "$(or $(MODEL),unknown)" \
 	  $(if $(LIMIT),--limit $(LIMIT),) \
-	  $(if $(CHAT_TEMPLATE),--chat-template $(CHAT_TEMPLATE),) \
 	  $(if $(TEMPERATURE),--temperature $(TEMPERATURE),) \
 	  --output-dir ../research/reports \
 	  --data-dir data
@@ -230,7 +230,7 @@ benchmark-baseline: build-benchmark
 	  --benchmark $(or $(BENCHMARK),all) \
 	  --model "$(or $(MODEL),unknown)-baseline" \
 	  $(if $(LIMIT),--limit $(LIMIT),) \
-	  $(if $(CHAT_TEMPLATE),--chat-template $(CHAT_TEMPLATE),) \
+	  --target inference \
 	  --proxy-url http://localhost:8001 \
 	  --screen-url http://localhost:8001 \
 	  --db baseline_results.db \

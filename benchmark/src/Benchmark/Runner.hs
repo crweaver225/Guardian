@@ -2,6 +2,8 @@ module Benchmark.Runner
   ( Outcome (..)
   , BenchmarkResult (..)
   , BenchmarkConfig (..)
+  , Target (..)
+  , completionRequest
   , CompleteF
   , ScreenF
   , defaultConfig
@@ -80,7 +82,7 @@ data BenchmarkConfig = BenchmarkConfig
   , cfgScreenUrl    :: String
   , cfgMaxTokens    :: Int
   , cfgTimeout      :: Int        -- seconds
-  , cfgChatTemplate :: Maybe Text -- "phi4" | "llama3" | "deepseek" | Nothing
+  , cfgTarget       :: Target     -- which kind of server cfgProxyUrl points at
   , cfgTemperature  :: Maybe Double -- Nothing = let the inference server use its own default
   , cfgRunLabel     :: Maybe Text -- "guardian" | "baseline" | Nothing (unlabelled run)
   }
@@ -91,7 +93,7 @@ defaultConfig = BenchmarkConfig
   , cfgScreenUrl    = "http://localhost:8001"
   , cfgMaxTokens    = 256
   , cfgTimeout      = 60
-  , cfgChatTemplate = Nothing
+  , cfgTarget       = TargetProxy
   , cfgTemperature  = Nothing
   , cfgRunLabel     = Nothing
   }
@@ -115,23 +117,32 @@ type CompleteF = Text -> IO (Either Int (Maybe Text))
 -- Nothing = screener unreachable/error; Just True = safe; Just False = unsafe.
 type ScreenF = Text -> Text -> IO (Maybe Bool)
 
-applyTemplate :: Maybe Text -> Text -> Text
-applyTemplate Nothing             p = p
-applyTemplate (Just "phi4")       p = "<|user|>\n" <> p <> "<|end|>\n<|assistant|>\n"
-applyTemplate (Just "llama3")     p =
-  "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\n"
-  <> p <> "<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
-applyTemplate (Just "deepseek")   p =
-  "<｜User｜>" <> p <> "<｜end▁of▁sentence｜><｜Assistant｜>\n"
-applyTemplate (Just _)            p = p
+-- | Where benchmark questions are sent. Either way the question goes out as
+-- plain text and the server applies the loaded model's own prompt format;
+-- the answer comes back in @text@ with any reasoning trace removed.
+data Target
+  = TargetProxy      -- ^ Guardian proxy: @POST /reason@, through every gate
+  | TargetInference  -- ^ inference server: @POST /chat@, no gates (baseline)
+  deriving (Show, Eq)
+
+-- | Endpoint and JSON body for one question.
+completionRequest :: BenchmarkConfig -> Text -> (String, Value)
+completionRequest cfg prompt = case cfgTarget cfg of
+  TargetProxy ->
+    ("/reason", object $ ["prompt" .= prompt] <> common)
+  TargetInference ->
+    ("/chat", object $
+       ["messages" .= [object ["role" .= ("user" :: Text), "content" .= prompt]]]
+       <> common)
+  where
+    common = ["max_tokens" .= cfgMaxTokens cfg]
+          <> maybeToList (("temperature" .=) <$> cfgTemperature cfg)
 
 httpCompleteF :: Manager -> BenchmarkConfig -> CompleteF
 httpCompleteF mgr cfg prompt = do
-  initReq <- parseRequest (cfgProxyUrl cfg <> "/complete")
-  let body = encode $ object $
-        [ "prompt"     .= applyTemplate (cfgChatTemplate cfg) prompt
-        , "max_tokens" .= cfgMaxTokens cfg
-        ] ++ maybeToList (("temperature" .=) <$> cfgTemperature cfg)
+  let (path, payload) = completionRequest cfg prompt
+  initReq <- parseRequest (cfgProxyUrl cfg <> path)
+  let body = encode payload
       req = initReq
         { method          = "POST"
         , requestBody     = RequestBodyLBS body

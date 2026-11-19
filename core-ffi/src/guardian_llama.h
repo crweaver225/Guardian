@@ -142,6 +142,80 @@ char* guardian_session_complete(
 /* Release the session and its llama_context. */
 void guardian_session_free(GuardianSession* session);
 
+/* ── Generation with stop sequences ────────────────────────────────────────
+ *
+ * The guardian_generate* functions are the general form of the
+ * guardian_complete* functions above (which now call them with no stop
+ * strings and add_special=1).
+ *
+ *   stops / n_stops — generation ends as soon as the output contains any of
+ *                     these strings. The stop string and anything after it are
+ *                     not returned. Pass NULL / 0 for none. Generation also
+ *                     ends on the model's end-of-generation token(s).
+ *   add_special     — 1: the tokenizer adds BOS if the model's vocab asks for
+ *                     it. 0: the prompt already contains every special token
+ *                     it needs (used with fully rendered chat prompts).
+ *
+ * Special tokens in the output are rendered as text (e.g. <think>), so stop
+ * strings can match them.
+ */
+
+char* guardian_generate(
+    GuardianModel*     model,
+    const char*        prompt,
+    int                max_tokens,
+    float              temperature,
+    const char* const* stops,
+    int                n_stops,
+    int                add_special
+);
+
+/*
+ * Streaming form. The callback receives only complete UTF-8 characters, and
+ * never any part of a stop string: text that could be the start of a stop
+ * string is held back until it can't be.
+ */
+int guardian_generate_stream(
+    GuardianModel*          model,
+    const char*             prompt,
+    int                     max_tokens,
+    float                   temperature,
+    const char* const*      stops,
+    int                     n_stops,
+    int                     add_special,
+    guardian_token_callback cb,
+    void*                   user_data
+);
+
+/*
+ * Session form. Reuses the longest prefix of the KV cache whose tokens match
+ * the new prompt's tokens, and re-evaluates everything after it, so the cache
+ * stays correct even when the new prompt diverges from the previous turn.
+ */
+char* guardian_session_generate(
+    GuardianSession*   session,
+    const char*        full_prompt,
+    int                max_tokens,
+    float              temperature,
+    const char* const* stops,
+    int                n_stops,
+    int                add_special
+);
+
+/*
+ * Read a GGUF metadata string (e.g. "tokenizer.chat_template",
+ * "general.name"). Returns a heap-allocated copy (free with
+ * guardian_free_string), or NULL if the key is absent.
+ */
+char* guardian_model_meta(GuardianModel* model, const char* key);
+
+/*
+ * The text of the model's BOS token (e.g. "<s>", "<|begin_of_text|>"), as it
+ * would appear in a rendered prompt. Returns a heap-allocated copy (free with
+ * guardian_free_string), or NULL if the model has no BOS token.
+ */
+char* guardian_model_bos_text(GuardianModel* model);
+
 #ifdef __cplusplus
 }
 #endif

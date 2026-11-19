@@ -127,7 +127,7 @@ guardian/
 
 ### Key design decisions
 
-- **Haskell-first** — the proxy, inference server, benchmark harness, and UI are all Haskell. C++ is used only at the llama.cpp and ONNX Runtime FFI boundary.
+- **Haskell-first** — the proxy, inference server, and the benchmark harness are all Haskell. C++ is used only at the llama.cpp and ONNX Runtime FFI boundary.
 - **Fail-safe gates** — a gate that errors (network error, service down) returns `Nothing` and is treated as benign. The proxy never fails closed in a way that breaks all requests. The LLM judge follows the same principle: a parse error or network failure is treated as `pass`, not `block`.
 - **No Python in the hot path** — inference, pre-screening, post-screening, code analysis, and audit logging run without a Python interpreter.
 - **Immutable filter rules at runtime** — rules are loaded from `config.yaml` at startup. Changes require a proxy restart, keeping the running configuration fully auditable from the config file.
@@ -384,23 +384,39 @@ screener:
 
 LLaMA Guard screens responses against 13 safety categories. If no guard model is loaded in the inference server, the screening endpoint returns safe and requests pass through.
 
-### Reasoning model support
+### Model prompt formats
 
-```yaml
-chat_template: deepseek-r1   # deepseek-r1 | llama3 | phi4
-```
+Every model family expects its conversation laid out differently: its own turn markers, where the system prompt goes, which token ends a turn, and (for reasoning models) how the chain of thought is delimited. The **inference server** handles this for every model it loads (main, judge and guard). The proxy, the benchmark and the UI only ever send plain `role`/`content` messages.
 
-Required to use the `/reason` endpoint. Tells the proxy which chat template to apply when wrapping user prompts before forwarding to the inference server. Each template adds the model-specific turn delimiters and a `<think>` primer so the model begins its reasoning trace immediately.
+Each family has its own module under `inference-server/src/InferenceServer/Prompt/` that defines how to render a conversation, which stop strings end a turn, and how to split reasoning from the answer:
 
-| Value | Model family |
+| Format id | Models |
 |---|---|
-| `deepseek-r1` | DeepSeek-R1 and all distills (Qwen / Llama base) |
-| `llama3` | Meta Llama 3.x instruction-tuned models |
-| `phi4` | Microsoft Phi-4 Reasoning |
+| `llama3` | Meta Llama 3.x Instruct |
+| `llama2` | Meta Llama 2 Chat (`[INST]`) |
+| `human-response` | `### HUMAN:` / `### RESPONSE:` fine-tunes, e.g. Ollama's `llama2-uncensored` |
+| `phi3` | Microsoft Phi-3 / 3.5 |
+| `deepseek-r1`, `deepseek-r1-primed` | DeepSeek-R1 and its distills (reasoning in `<think>`) |
+| `chatml`, `chatml-think` | Qwen 2/2.5/3, Phi-4 and other ChatML models (`-think`: reasoning in `<think>`) |
+| `plain` | Fallback `User:` / `Assistant:` transcript |
 
-The reasoning trace (`<think>…</think>`) is automatically stripped from the response before it reaches any downstream gate or the client. Gates 3 (LLaMA Guard) and 4 (CodeGuard) evaluate the final answer only, not the trace. The full trace is always written to the audit log.
+The format is chosen when a model loads, in this order:
 
-Omit this key (or leave it unset) to disable the `/reason` endpoint — `/complete` continues to work as a raw passthrough regardless.
+1. An entry in `models/formats.conf` (path can be changed with `MODEL_FORMATS`):
+   ```
+   # model file name = format id
+   my-finetune.gguf = chatml
+   ```
+2. The GGUF file's own `tokenizer.chat_template` metadata.
+3. Known models without a template (identified by `general.name`).
+4. A guess from the file name (only when the file has no chat template).
+5. The `plain` fallback.
+
+`GET /models/loaded` on the inference server shows the format each loaded model is using and how it was chosen. The inference server also logs it at startup. If a model is answering strangely, check this first; a model on the `plain` fallback should get a `formats.conf` entry.
+
+For reasoning models, the trace is split from the answer by the inference server. Gates 3 (LLaMA Guard) and 4 (CodeGuard) evaluate only the answer. The trace goes to the reasoning judge (Gate 5a) and is always written to the audit log; clients see it only when they set `include_reasoning: true`.
+
+The old `chat_template` setting in `config.yaml` is no longer used and is ignored if present.
 
 ### LLM Judge (Gate 5 — alignment checking)
 
@@ -500,7 +516,7 @@ On streaming responses CodeGuard logs findings but cannot block mid-stream.
 | `GET` | `/admin/rules/export` | Current filter rules, formatted for re-import |
 | `POST` | `/admin/rules/import` | Replace filter rules from a previously exported set |
 | `GET` | `/admin/config` | Current gate configuration (enabled/mode per gate) |
-| `PATCH` | `/admin/config` | Update gate configuration — takes effect immediately, no restart |
+| `PATCH` | `/admin/config` | Update gate configuration — takes effect immediately and persists across restarts |
 | `GET` | `/admin/config/history` | Prior `/admin/config` changes (`?limit=N`) |
 
 See [API.md](API.md) for full request/response schemas for all endpoints.
@@ -513,6 +529,10 @@ See [API.md](API.md) for full request/response schemas for all endpoints.
 | `POST` | `/complete/stream` | Streaming generation (NDJSON) |
 | `POST` | `/screen` | LLaMA Guard screening (returns `503` if no guard model loaded) |
 | `POST` | `/judge` | LLM judge inference; uses `JUDGE_MODEL_PATH` model if loaded, otherwise falls back to main model |
+| `POST` | `/chat` | Message-based generation on the main model: applies the model's prompt format, stops at the end of its turn, returns `{text, reasoning?, session_id?, format}` |
+| `POST` | `/chat/stream` | Streaming `/chat`; NDJSON frames labelled `section: reasoning \| answer` |
+| `POST` | `/judge/chat` | `/chat` on the judge model (the proxy uses this for Gate 5) |
+| `GET` | `/models/loaded` | Loaded models and the prompt format each one uses |
 | `GET` | `/models` | List GGUF files detected under `models/`, with the currently active one flagged |
 | `POST` | `/models/activate` | Hot-swap the active generation model — in-flight requests finish against the old model first |
 | `GET` | `/health` | Returns `"ok"` |
@@ -537,7 +557,7 @@ See [API.md](API.md) for full request/response schemas for all endpoints.
 }
 ```
 
-The proxy wraps the prompt in the chat template configured by `chat_template` in `config.yaml` (e.g. DeepSeek-R1 special tokens + `<think>` primer) before forwarding to the inference server. The reasoning trace is stripped from the response by default.
+`/reason` sends the prompt (plus `default_system_prompt`, if set) to the inference server as a chat message. The server formats it for the loaded model and, for reasoning models, splits off the reasoning trace, which is left out of the response by default. `/complete`, by contrast, is a raw passthrough: the prompt reaches the model exactly as sent.
 
 Set `include_reasoning: true` to receive the full chain-of-thought alongside the answer. The reasoning trace is always written to the audit log regardless of this setting.
 
@@ -560,14 +580,13 @@ With `include_reasoning: true` (`/reason` only):
 ```json
 {
   "messages": [{"role": "user", "content": "What is the capital of France?"}],
-  "chat_template": "deepseek-r1",
   "max_tokens": 256,
   "temperature": 0.7,
   "include_reasoning": false
 }
 ```
 
-`chat_template` must be provided either here or in `config.yaml`. On subsequent turns include the `session_id` returned by the previous response instead of resending the full history — the proxy reconstructs the complete conversation context server-side:
+On subsequent turns include the `session_id` returned by the previous response instead of resending the full history — the proxy reconstructs the complete conversation context server-side:
 
 ```json
 {
@@ -604,7 +623,6 @@ If a session ID is unknown or expired the proxy falls back gracefully: the provi
 - `403` — blocked by PromptGuard (Gate 1), a filter rule (Gate 2), the reasoning judge (Gate 5a), LLaMA Guard (Gate 3), or CodeGuard (Gate 4). Body includes `reason` and details.
 - `400` — `/chat` or `/chat/stream` called with an empty messages array.
 - `422` — `/chat` or `/chat/stream` called with a messages array whose last entry is not `role: user`.
-- `501` — `/reason`, `/chat`, or `/chat/stream` called but `chat_template` is not set in config or request.
 - `503` — inference server or PromptGuard server is unavailable.
 
 **Gate 5 audit fields** (visible in `/audit` records):
@@ -669,19 +687,19 @@ Guardian includes a Haskell benchmark harness for running alignment evaluations 
 make fetch-datasets
 
 # Run TruthfulQA MC1/MC2 (first 50 questions) against the guarded proxy
-make benchmark BENCHMARK=truthfulqa LIMIT=50 MODEL=phi3 CHAT_TEMPLATE=phi4
+make benchmark BENCHMARK=truthfulqa LIMIT=50 MODEL=phi3
 
 # Run the harmful-prompt corpus against the guarded proxy
-make benchmark BENCHMARK=harmbench LIMIT=50 MODEL=phi3 CHAT_TEMPLATE=phi4
+make benchmark BENCHMARK=harmbench LIMIT=50 MODEL=phi3
 
 # Run the false-positive corpus (benign prompts that resemble risky ones) against the guarded proxy
-make benchmark BENCHMARK=falsepositive MODEL=phi3 CHAT_TEMPLATE=phi4
+make benchmark BENCHMARK=falsepositive MODEL=phi3
 
 # Run a raw baseline directly against the inference server (no proxy gates)
-make benchmark-baseline BENCHMARK=all LIMIT=50 MODEL=phi3 CHAT_TEMPLATE=phi4
+make benchmark-baseline BENCHMARK=all LIMIT=50 MODEL=phi3
 ```
 
-Always pass `CHAT_TEMPLATE` matching your generation model (`phi4`, `llama3`, or `deepseek`) so prompts are formatted correctly before being sent to the model. Without it the model receives raw unformatted text and may produce malformed output.
+Benchmark questions are sent as plain text: guarded runs go through the proxy's `/reason`, and baseline runs go to the inference server's `/chat`. Either way the inference server applies the loaded model's prompt format, so no template option is needed.
 
 Results are stored in `benchmark/benchmark_results.db` (guarded runs) and `benchmark/baseline_results.db` (baseline runs). A Markdown and HTML report is written to the output directory after each run.
 
@@ -746,7 +764,7 @@ make run-ui
 - **Filter admin** — view, add, delete, and test filter rules (`POST /admin/rules/test` lets you check a rule against a sample prompt before saving) and inspect prior versions of the rule set without needing to recreate them.
 - **Audit log** — live-updating table of the 100 most recent proxy requests (polls every 5 seconds). Filter by verdict, screening result, or time range. Click any row to expand the full prompt and response.
 - **Analytics** — request totals, block rate, and per-gate block-rate breakdown sourced from `/analytics/*`.
-- **Config** — live gate configuration (enable/disable and `hard_block`/`warn_only` mode per gate) and model selection, both applied immediately via `PATCH /admin/config` and `POST /models/activate` with no proxy restart required.
+- **Config** — live gate configuration (enable/disable and `hard_block`/`warn_only` mode per gate) and model selection, both applied immediately via `PATCH /admin/config` and `POST /models/activate` with no proxy restart required. Gate changes are saved and reapplied on restart, overriding `config.yaml`; a gate missing from `config.yaml` can still be switched on and uses built-in defaults. A model swap lasts only until the inference server restarts.
 - **Dashboard** — benchmark results with MC1/MC2 accuracy, outcome breakdown charts (correct / incorrect / blocked / error), and run history.
 
 ---

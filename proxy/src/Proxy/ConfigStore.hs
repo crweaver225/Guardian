@@ -8,7 +8,9 @@ module Proxy.ConfigStore
   , getConfigValue
   , applyConfigPatch
   , getConfigHistory
-  , applyPatchToConfig
+  , applyOverrides
+  , effectiveGateState
+  , isValidConfigEntry
   ) where
 
 import           Control.Monad          (forM_)
@@ -17,7 +19,7 @@ import           Data.Aeson             (FromJSON (..), ToJSON (..), object,
 import qualified Data.ByteString.Lazy   as LBS
 import           Data.Map.Strict        (Map)
 import qualified Data.Map.Strict        as Map
-import           Data.Maybe             (fromMaybe)
+import           Data.Maybe             (fromMaybe, isJust)
 import           Data.Text              (Text)
 import qualified Data.Text              as T
 import           Data.Time              (defaultTimeLocale, formatTime, getCurrentTime)
@@ -28,7 +30,9 @@ import           Database.SQLite.Simple (Connection, Only (..), execute,
 
 import qualified Proxy.CodeGuard        as CG
 import           Proxy.CodeGuard        (CodeGuardConfig (..))
-import           Proxy.Config           (Config (..))
+import           Proxy.Config           (Config (..), defaultCodeGuardConfig,
+                                        defaultJudgeConfig, defaultPreScreenConfig,
+                                        defaultScreenConfig)
 import           Proxy.LLMJudge         (JudgeConfig (..), JudgeMode (..))
 import qualified Proxy.PreScreen        as PS
 import           Proxy.PreScreen        (PreScreenConfig (..))
@@ -141,13 +145,23 @@ getConfigValue conn key = do
     [Only v] -> Just v
     _        -> Nothing
 
+-- | Is this a known runtime key with an acceptable value? @.enabled@ keys
+-- take @true@/@false@; @.mode@ keys take @hard_block@/@warn_only@.
+isValidConfigEntry :: Text -> Text -> Bool
+isValidConfigEntry k v
+  | k `notElem` runtimeKeys        = False
+  | ".enabled" `T.isSuffixOf` k    = v `elem` ["true", "false"]
+  | ".mode"    `T.isSuffixOf` k    = v `elem` ["hard_block", "warn_only"]
+  | otherwise                      = True
+
 -- | Apply a patch to the DB: write each valid key, record history.
--- Returns a list of keys that were rejected (unknown key names).
+-- Returns a list of keys that were rejected (unknown key names or
+-- invalid values).
 applyConfigPatch :: Connection -> Text -> ConfigPatch -> IO [Text]
 applyConfigPatch conn userId (ConfigPatch patch) = do
   now <- formatTime defaultTimeLocale "%Y-%m-%dT%H:%M:%SZ" <$> getCurrentTime
-  let validPairs   = Map.filterWithKey (\k _ -> k `elem` runtimeKeys) patch
-      unknownKeys  = Map.keys (Map.filterWithKey (\k _ -> k `notElem` runtimeKeys) patch)
+  let validPairs   = Map.filterWithKey isValidConfigEntry patch
+      unknownKeys  = Map.keys (Map.filterWithKey (\k v -> not (isValidConfigEntry k v)) patch)
   forM_ (Map.toList validPairs) $ \(k, v) -> do
     mOld   <- getConfigValue conn k
     histId <- toText <$> nextRandom
@@ -173,57 +187,98 @@ getConfigHistory conn mLimit = do
   pure [ ConfigHistoryEntry i k o n ca cb | (i, k, o, n, ca, cb) <- rows ]
 
 -- ---------------------------------------------------------------------------
--- In-memory patch: translate key-value map to a Config update
+-- Effective runtime config: baseline (config.yaml) + stored overrides
 -- ---------------------------------------------------------------------------
 
--- | Apply a runtime patch to an in-memory 'Config'.
--- Only keys in 'runtimeKeys' have any effect; others are ignored.
-applyPatchToConfig :: Map Text Text -> Config -> Config
-applyPatchToConfig m cfg = foldr applyOne cfg (Map.toList m)
+-- | Recompute every runtime-configurable field of @current@ from the
+-- startup @baseline@ (config.yaml) plus the full map of stored overrides
+-- (the config_store table). All other fields of @current@ — e.g. the chat
+-- template kept in sync by the model-template loop — are left untouched.
+--
+-- Per gate:
+--
+--   * @<gate>.enabled = "false"@ → gate off.
+--   * @<gate>.enabled = "true"@  → gate on, using the baseline settings, or
+--     the built-in defaults if config.yaml has no section for it.
+--   * no @.enabled@ override     → on iff config.yaml has a section for it.
+--   * @<gate>.mode@, if stored, overrides the mode whenever the gate is on.
+--
+-- Because the result depends only on @baseline@ and the override map (not
+-- on the order patches arrived in), re-enabling a gate restores it, and
+-- replaying the stored overrides at startup reproduces the same state.
+applyOverrides :: Config -> Map Text Text -> Config -> Config
+applyOverrides base ov cur = cur
+  { cfgScreener       = resolveGate ov "screener"
+                          (cfgScreener base) (defaultScreenConfig base) setScreenMode
+  , cfgPreScreener    = resolveGate ov "pre_screener"
+                          (cfgPreScreener base) defaultPreScreenConfig setPreScreenMode
+  , cfgCodeGuard      = resolveGate ov "code_guard"
+                          (cfgCodeGuard base) defaultCodeGuardConfig setCodeGuardMode
+  , cfgReasoningJudge = resolveGate ov "reasoning_judge"
+                          (cfgReasoningJudge base) defaultJudgeConfig setJudgeMode
+  , cfgAgentJudge     = resolveGate ov "agent_judge"
+                          (cfgAgentJudge base) defaultJudgeConfig setJudgeMode
+  , cfgDefaultSystemPrompt =
+      case Map.lookup "default_system_prompt" ov of
+        Just v  -> if T.null v then Nothing else Just v
+        Nothing -> cfgDefaultSystemPrompt base
+  }
+
+-- | The effective enabled/mode state of every gate, keyed the same way as
+-- 'PATCH /admin/config' (e.g. @screener.enabled@, @screener.mode@). A
+-- disabled gate still reports the mode it would use if switched back on.
+effectiveGateState :: Config -> Map Text Text -> Map Text Text
+effectiveGateState base ov = Map.fromList $ concat
+  [ entry "screener"        (cfgScreener base)       (defaultScreenConfig base) setScreenMode     (screenModeText . scMode)
+  , entry "pre_screener"    (cfgPreScreener base)    defaultPreScreenConfig     setPreScreenMode  (preScreenModeText . pscMode)
+  , entry "code_guard"      (cfgCodeGuard base)      defaultCodeGuardConfig     setCodeGuardMode  (codeGuardModeText . cgcMode)
+  , entry "reasoning_judge" (cfgReasoningJudge base) defaultJudgeConfig         setJudgeMode      (judgeModeText . jcMode)
+  , entry "agent_judge"     (cfgAgentJudge base)     defaultJudgeConfig         setJudgeMode      (judgeModeText . jcMode)
+  ]
   where
-    applyOne (k, v) c = case k of
-      "screener.mode" ->
-        c { cfgScreener = updateScreenMode v <$> cfgScreener c }
-      "screener.enabled" ->
-        if v == "false"
-          then c { cfgScreener = Nothing }
-          else c
-      "pre_screener.mode" ->
-        c { cfgPreScreener = updatePreScreenMode v <$> cfgPreScreener c }
-      "pre_screener.enabled" ->
-        if v == "false"
-          then c { cfgPreScreener = Nothing }
-          else c
-      "code_guard.mode" ->
-        c { cfgCodeGuard = updateCodeGuardMode v <$> cfgCodeGuard c }
-      "code_guard.enabled" ->
-        if v == "false"
-          then c { cfgCodeGuard = Nothing }
-          else c
-      "reasoning_judge.mode" ->
-        c { cfgReasoningJudge = updateJudgeMode v <$> cfgReasoningJudge c }
-      "reasoning_judge.enabled" ->
-        if v == "false"
-          then c { cfgReasoningJudge = Nothing }
-          else c
-      "agent_judge.mode" ->
-        c { cfgAgentJudge = updateJudgeMode v <$> cfgAgentJudge c }
-      "agent_judge.enabled" ->
-        if v == "false"
-          then c { cfgAgentJudge = Nothing }
-          else c
-      "default_system_prompt" ->
-        c { cfgDefaultSystemPrompt = if T.null v then Nothing else Just v }
-      _ -> c
+    entry :: Text -> Maybe a -> a -> (Text -> a -> a) -> (a -> Text) -> [(Text, Text)]
+    entry name mBase dflt setMode modeText =
+      let (enabled, g) = gateSettings ov name mBase dflt setMode
+      in [ (name <> ".enabled", if enabled then "true" else "false")
+         , (name <> ".mode",    modeText g)
+         ]
 
-    updateScreenMode "warn_only" sc = sc { scMode = SC.WarnOnly }
-    updateScreenMode _           sc = sc { scMode = SC.HardBlock }
+    screenModeText SC.WarnOnly     = "warn_only"
+    screenModeText SC.HardBlock    = "hard_block"
+    preScreenModeText PS.WarnOnly  = "warn_only"
+    preScreenModeText PS.HardBlock = "hard_block"
+    codeGuardModeText CG.WarnOnly  = "warn_only"
+    codeGuardModeText CG.HardBlock = "hard_block"
+    judgeModeText JWarnOnly        = "warn_only"
+    judgeModeText JHardBlock       = "hard_block"
 
-    updatePreScreenMode "warn_only" psc = psc { pscMode = PS.WarnOnly }
-    updatePreScreenMode _           psc = psc { pscMode = PS.HardBlock }
+resolveGate :: Map Text Text -> Text -> Maybe a -> a -> (Text -> a -> a) -> Maybe a
+resolveGate ov name mBase dflt setMode =
+  let (enabled, g) = gateSettings ov name mBase dflt setMode
+  in if enabled then Just g else Nothing
 
-    updateCodeGuardMode "warn_only" cgc = cgc { cgcMode = CG.WarnOnly }
-    updateCodeGuardMode _           cgc = cgc { cgcMode = CG.HardBlock }
+-- | Whether a gate is on, and the settings it uses (or would use) when on.
+gateSettings :: Map Text Text -> Text -> Maybe a -> a -> (Text -> a -> a) -> (Bool, a)
+gateSettings ov name mBase dflt setMode = (enabled, withMode (fromMaybe dflt mBase))
+  where
+    enabled = case Map.lookup (name <> ".enabled") ov of
+      Just "false" -> False
+      Just "true"  -> True
+      _            -> isJust mBase
+    withMode g = maybe g (`setMode` g) (Map.lookup (name <> ".mode") ov)
 
-    updateJudgeMode "hard_block" jc = jc { jcMode = JHardBlock }
-    updateJudgeMode _            jc = jc { jcMode = JWarnOnly }
+setScreenMode :: Text -> ScreenConfig -> ScreenConfig
+setScreenMode "warn_only" sc = sc { scMode = SC.WarnOnly }
+setScreenMode _           sc = sc { scMode = SC.HardBlock }
+
+setPreScreenMode :: Text -> PreScreenConfig -> PreScreenConfig
+setPreScreenMode "warn_only" psc = psc { pscMode = PS.WarnOnly }
+setPreScreenMode _           psc = psc { pscMode = PS.HardBlock }
+
+setCodeGuardMode :: Text -> CodeGuardConfig -> CodeGuardConfig
+setCodeGuardMode "warn_only" cgc = cgc { cgcMode = CG.WarnOnly }
+setCodeGuardMode _           cgc = cgc { cgcMode = CG.HardBlock }
+
+setJudgeMode :: Text -> JudgeConfig -> JudgeConfig
+setJudgeMode "hard_block" jc = jc { jcMode = JHardBlock }
+setJudgeMode _            jc = jc { jcMode = JWarnOnly }

@@ -11,23 +11,16 @@ module Proxy.LLMJudge
   , runAgentJudge
   ) where
 
-import           Control.Exception          (SomeException, try)
-import           Data.Aeson                 (FromJSON (..), decode, encode,
-                                             withObject, (.:))
-import qualified Data.Aeson                 as Aeson
+import           Data.Aeson                 (FromJSON (..), decode, withObject, (.:))
 import qualified Data.ByteString.Lazy       as LBS
 import           Data.List                  (findIndex)
 import           Data.Text                  (Text)
 import qualified Data.Text                  as T
 import qualified Data.Text.Encoding         as TE
-import           Network.HTTP.Client        (Manager, RequestBody (..),
-                                             httpLbs, method, parseRequest,
-                                             requestBody, requestHeaders,
-                                             responseBody)
-import           Network.HTTP.Types         (hContentType)
+import           Network.HTTP.Client        (Manager)
 
-import           Proxy.Types                (ModelRequest (..), ModelResponse (..),
-                                             Verdict (..))
+import           Proxy.Inference            (InferenceReply (..), judgeChatOnInference)
+import           Proxy.Types                (Verdict (..))
 
 -- ---------------------------------------------------------------------------
 -- Public types
@@ -106,30 +99,15 @@ runAgentJudge mgr baseUrl userGoal actionTrace =
 -- HTTP call + response parsing
 -- ---------------------------------------------------------------------------
 
+-- | Ask the judge model via the inference server's @/judge/chat@, which
+-- applies the judge model's own prompt format. If the judge is a reasoning
+-- model, its trace is split off and only the answer is parsed as the verdict.
 callJudge :: Manager -> String -> Text -> IO JudgeResult
 callJudge mgr baseUrl promptText = do
-  result <- try @SomeException $ do
-    initReq <- parseRequest (baseUrl <> "/judge")
-    let httpReq = initReq
-          { method         = "POST"
-          , requestBody    = RequestBodyLBS $ encode ModelRequest
-              { prompt           = promptText
-              , model            = Nothing
-              , maxTokens        = Just 300
-              , temperature      = Just 0.1
-              , includeReasoning = Nothing
-              , sessionId        = Nothing
-              }
-          , requestHeaders = [(hContentType, "application/json")]
-          }
-    resp <- httpLbs httpReq mgr
-    pure (responseBody resp)
+  result <- judgeChatOnInference mgr baseUrl promptText
   case result of
-    Left ex  -> pure (JudgeError (T.pack (show ex)))
-    Right bs ->
-      case Aeson.eitherDecode @ModelResponse bs of
-        Left err -> pure (JudgeError (T.pack err))
-        Right mr -> parseJudgeResponse (responseText mr)
+    Left err    -> pure (JudgeError (T.pack err))
+    Right reply -> parseJudgeResponse (irAnswer reply)
 
 parseJudgeResponse :: Text -> IO JudgeResult
 parseJudgeResponse txt =

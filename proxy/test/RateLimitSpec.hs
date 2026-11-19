@@ -24,7 +24,6 @@ minimalConfig = Config
   , cfgScreener               = Nothing
   , cfgPreScreener            = Nothing
   , cfgCodeGuard              = Nothing
-  , cfgChatTemplate           = Nothing
   , cfgReasoningJudge         = Nothing
   , cfgAgentJudge             = Nothing
   , cfgDefaultSystemPrompt    = Nothing

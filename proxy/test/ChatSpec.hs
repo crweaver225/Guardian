@@ -7,7 +7,9 @@ import           Data.Aeson                       (decode, encode, object, (.=))
 import qualified Data.Text                         as T
 import           Network.HTTP.Client              (defaultManagerSettings, newManager)
 import           Network.HTTP.Types               (hContentType, status200)
+import           Data.IORef                       (atomicModifyIORef', newIORef, readIORef)
 import           Network.Wai                      (responseLBS)
+import qualified Network.Wai                      as Wai
 import qualified Network.Wai.Handler.Warp         as Warp
 import           Network.Wai.Test                 (simpleBody)
 import           Test.Hspec
@@ -16,7 +18,7 @@ import           Test.Hspec.Wai
 import           Proxy.Audit                      (initDb, queryAuditRecords)
 import           Proxy.Types                      (AuditRecord (..), ChatRequest (..),
                                                    ChatMessage (..), ChatResponse (..),
-                                                   ChatRole (..), ChatTemplate (..), Verdict (..))
+                                                   ChatRole (..), Verdict (..))
 import           Proxy.Config                     (Config (..))
 import           Proxy.Filter                     (FilterRule (..))
 import           Proxy.Server                     (makeApp)
@@ -42,7 +44,6 @@ baseConfig = Config
   , cfgScreener            = Nothing
   , cfgPreScreener         = Nothing
   , cfgCodeGuard           = Nothing
-  , cfgChatTemplate        = Just DeepSeekR1
   , cfgReasoningJudge      = Nothing
   , cfgAgentJudge          = Nothing
   , cfgDefaultSystemPrompt = Nothing
@@ -51,9 +52,6 @@ baseConfig = Config
   , cfgRateLimitWindowSeconds = 60
   , cfgAllowedOrigins      = ["http://localhost:5173", "http://localhost:8000"]
   }
-
-noTemplateConfig :: Config
-noTemplateConfig = baseConfig { cfgChatTemplate = Nothing }
 
 -- | POST body helpers
 chatBody :: [ChatMessage] -> LBSC.ByteString
@@ -71,16 +69,37 @@ spec = describe "POST /chat" $ do
   mgr <- runIO (newManager defaultManagerSettings)
 
   -- -----------------------------------------------------------------
-  -- No chat_template configured
+  -- Prompt formatting is the inference server's job
   -- -----------------------------------------------------------------
-  describe "501 when chat_template is not configured" $ do
-    conn <- runIO (initDb ":memory:")
-    with (makeApp noTemplateConfig conn mgr Nothing Nothing) $ do
-      it "returns 501 when chat_template is not set in config" $
-        request "POST" "/chat"
-          [("Content-Type", "application/json")]
-          (chatBody [ChatMessage RoleUser "hello"])
-          `shouldRespondWith` 501
+  describe "forwards messages, not a formatted prompt" $ do
+    -- Record every request: the proxy's background health check also hits
+    -- this mock (GET /health), so look for the /chat call specifically.
+    seen <- runIO (newIORef [])
+    (fPort, fSock) <- runIO Warp.openFreePort
+    runIO $ void $ forkIO $
+      Warp.runSettingsSocket Warp.defaultSettings fSock $ \req respond -> do
+        body <- Wai.strictRequestBody req
+        atomicModifyIORef' seen (\xs -> ((Wai.rawPathInfo req, body) : xs, ()))
+        respond $ responseLBS status200 [(hContentType, "application/json")]
+          "{\"text\":\"ok\",\"format\":\"llama3\"}"
+    runIO $ threadDelay 20000
+    let fUrl = "http://127.0.0.1:" <> show fPort
+    fConn <- runIO (initDb ":memory:")
+    with (makeApp baseConfig { cfgModelServer = fUrl, cfgDefaultSystemPrompt = Just "Be brief." }
+                  fConn mgr Nothing Nothing) $ do
+      it "calls the inference server's /chat with role/content messages" $ do
+        _ <- request "POST" "/chat" [("Content-Type", "application/json")]
+               (chatBody [ChatMessage RoleUser "hello"])
+        mSeen <- liftIO (lookup "/chat" <$> readIORef seen)
+        liftIO $ mSeen `shouldSatisfy` (/= Nothing)
+        let sent = maybe "" LBSC.unpack mSeen
+        liftIO $ sent `shouldContain` "\"role\":\"user\""
+        liftIO $ sent `shouldContain` "\"content\":\"hello\""
+        -- the default system prompt travels as a message too
+        liftIO $ sent `shouldContain` "\"content\":\"Be brief.\""
+        -- no model-specific markup is built by the proxy
+        liftIO $ sent `shouldNotContain` "<|"
+        liftIO $ sent `shouldNotContain` "[INST]"
 
   -- -----------------------------------------------------------------
   -- Input validation

@@ -19,6 +19,7 @@ data Config = Config
   , cfgJudgePath      :: Maybe FilePath
   , cfgJudgeNCtx      :: Int
   , cfgJudgeGpuLayers :: Int        -- JUDGE_GPU_LAYERS,   default 0 (CPU)
+  , cfgFormatsPath    :: FilePath   -- MODEL_FORMATS, default <models dir>/formats.conf
   } deriving (Show)
 
 loadConfig :: IO Config
@@ -36,6 +37,7 @@ loadConfig = do
   let judgePath  = judgePathRaw >>= \p -> if null p then Nothing else Just p
   judgeNCtx      <- fromMaybe 2048 . (>>= readMaybe) <$> lookupEnv "JUDGE_N_CTX"
   judgeGpuLayers <- fromMaybe 0    . (>>= readMaybe) <$> lookupEnv "JUDGE_GPU_LAYERS"
+  formatsPath    <- fromMaybe (modelsDir <> "/formats.conf") <$> lookupEnv "MODEL_FORMATS"
   pure Config
     { cfgPort           = port
     , cfgModelPath      = path
@@ -48,4 +50,5 @@ loadConfig = do
     , cfgJudgePath      = judgePath
     , cfgJudgeNCtx      = judgeNCtx
     , cfgJudgeGpuLayers = judgeGpuLayers
+    , cfgFormatsPath    = formatsPath
     }

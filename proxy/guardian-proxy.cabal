@@ -12,16 +12,15 @@ library
     Proxy.Audit
     Proxy.Auth
     Proxy.AuthMiddleware
-    Proxy.ChatTemplate
     Proxy.Classifier
     Proxy.CodeGuard
     Proxy.Config
     Proxy.ConfigStore
     Proxy.Filter
     Proxy.HealthCheck
+    Proxy.Inference
     Proxy.LLMJudge
     Proxy.Migrate
-    Proxy.ModelTemplate
     Proxy.PreScreen
     Proxy.RateLimit
     Proxy.ReasoningParser
@@ -84,7 +83,6 @@ test-suite guardian-proxy-test
     AuthSpec
     ChatSpec
     ChatStreamSpec
-    ChatTemplateSpec
     ClassifierSpec
     CodeGuardSpec
     ConfigStoreSpec
@@ -92,7 +90,6 @@ test-suite guardian-proxy-test
     HealthCheckSpec
     LLMJudgeSpec
     MigrateSpec
-    ModelTemplateSpec
     PreScreenSpec
     RateLimitSpec
     ReasoningParserSpec

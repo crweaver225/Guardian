@@ -8,7 +8,10 @@ import           Test.Hspec
 import           Proxy.Config            (Config (..))
 import           Proxy.ConfigStore
 import           Proxy.Migrate           (allMigrations, runMigrations)
-import           Data.Maybe              (isNothing)
+import           Data.Maybe              (isJust, isNothing)
+import           Proxy.LLMJudge          (JudgeConfig (..), JudgeMode (..))
+import qualified Proxy.PreScreen         as PS
+import           Proxy.PreScreen         (PreScreenConfig (..))
 import           Proxy.Screen            (ScreenConfig (..), ScreenMode (..))
 
 -- | Minimal Config for TVar tests.
@@ -26,7 +29,6 @@ minimalConfig = Config
   , cfgScreener            = Nothing
   , cfgPreScreener         = Nothing
   , cfgCodeGuard           = Nothing
-  , cfgChatTemplate        = Nothing
   , cfgReasoningJudge      = Nothing
   , cfgAgentJudge          = Nothing
   , cfgDefaultSystemPrompt = Nothing
@@ -121,54 +123,111 @@ spec = describe "Proxy.ConfigStore" $ do
       length history `shouldBe` 3
       close conn
 
-  describe "applyPatchToConfig" $ do
+    it "rejects invalid values for .enabled and .mode keys" $ do
+      conn <- open ":memory:"
+      runMigrations conn allMigrations
+      rejected <- applyConfigPatch conn "user1" $ ConfigPatch $ Map.fromList
+        [ ("screener.enabled", "yes")
+        , ("code_guard.mode",  "block")
+        , ("agent_judge.mode", "warn_only")
+        ]
+      rejected `shouldMatchList` ["screener.enabled", "code_guard.mode"]
+      stored <- getAllConfig conn
+      Map.keys stored `shouldBe` ["agent_judge.mode"]
+      close conn
 
-    it "screener.mode warn_only flips ScreenConfig mode when screener is present" $ do
-      let sc  = ScreenConfig { scUrl = "http://localhost:9000", scMode = HardBlock }
-          cfg = minimalConfig { cfgScreener = Just sc }
-          patched = applyPatchToConfig (Map.fromList [("screener.mode", "warn_only")]) cfg
-      fmap scMode (cfgScreener patched) `shouldBe` Just WarnOnly
+  describe "applyOverrides" $ do
+    let sc       = ScreenConfig { scUrl = "http://localhost:9000", scMode = HardBlock }
+        withScr  = minimalConfig { cfgScreener = Just sc }
+        apply base kvs = applyOverrides base (Map.fromList kvs) base
 
-    it "screener.enabled false removes the screener" $ do
-      let sc  = ScreenConfig { scUrl = "http://localhost:9000", scMode = HardBlock }
-          cfg = minimalConfig { cfgScreener = Just sc }
-          patched = applyPatchToConfig (Map.fromList [("screener.enabled", "false")]) cfg
-      cfgScreener patched `shouldSatisfy` isNothing
+    it "with no overrides, the result matches config.yaml" $ do
+      let cfg = apply withScr []
+      fmap scMode (cfgScreener cfg) `shouldBe` Just HardBlock
+      cfgPreScreener cfg `shouldSatisfy` isNothing
 
-    it "default_system_prompt updates cfgDefaultSystemPrompt" $ do
-      let patched = applyPatchToConfig
-                      (Map.fromList [("default_system_prompt", "You are a helpful AI.")])
-                      minimalConfig
-      cfgDefaultSystemPrompt patched `shouldBe` Just "You are a helpful AI."
+    it "screener.mode warn_only flips ScreenConfig mode when screener is present" $
+      fmap scMode (cfgScreener (apply withScr [("screener.mode", "warn_only")]))
+        `shouldBe` Just WarnOnly
 
-    it "default_system_prompt empty string sets to Nothing" $ do
-      let patched = applyPatchToConfig
-                      (Map.fromList [("default_system_prompt", "")])
-                      minimalConfig { cfgDefaultSystemPrompt = Just "old" }
-      cfgDefaultSystemPrompt patched `shouldBe` Nothing
+    it "screener.enabled false removes the screener" $
+      cfgScreener (apply withScr [("screener.enabled", "false")]) `shouldSatisfy` isNothing
 
-    it "unknown keys are silently ignored — known fields unchanged" $ do
-      let patched = applyPatchToConfig
-                      (Map.fromList [("totally.unknown", "value")])
-                      minimalConfig
-      cfgScreener            patched `shouldSatisfy` isNothing
-      cfgDefaultSystemPrompt patched `shouldBe` Nothing
+    it "re-enabling a disabled gate restores its config.yaml settings" $ do
+      let off = apply withScr [("screener.enabled", "false")]
+          on  = applyOverrides withScr (Map.fromList [("screener.enabled", "true")]) off
+      fmap scUrl (cfgScreener on) `shouldBe` Just "http://localhost:9000"
 
-    it "applies multiple keys in one patch" $ do
-      let patched = applyPatchToConfig
-                      (Map.fromList
-                         [ ("default_system_prompt", "sys")
-                         , ("agent_judge.enabled",   "false")
-                         ])
-                      minimalConfig
-      cfgDefaultSystemPrompt patched `shouldBe` Just "sys"
-      cfgAgentJudge patched          `shouldBe` Nothing
+    it "a stored mode survives disable/enable" $ do
+      let cfg = apply withScr [("screener.enabled", "true"), ("screener.mode", "warn_only")]
+      fmap scMode (cfgScreener cfg) `shouldBe` Just WarnOnly
+
+    it "enabling a gate absent from config.yaml uses the built-in defaults" $ do
+      let cfg = apply minimalConfig
+                  [ ("agent_judge.enabled",  "true")
+                  , ("pre_screener.enabled", "true")
+                  , ("screener.enabled",     "true")
+                  ]
+      cfgAgentJudge cfg `shouldBe` Just JudgeConfig { jcMode = JWarnOnly, jcModelUrl = Nothing }
+      fmap pscUrl  (cfgPreScreener cfg) `shouldBe` Just "http://localhost:8003"
+      fmap pscMode (cfgPreScreener cfg) `shouldBe` Just PS.HardBlock
+      -- LLaMA Guard runs inside the inference server, so default to its URL
+      fmap scUrl (cfgScreener cfg) `shouldBe` Just (cfgModelServer minimalConfig)
+
+    it "a mode override alone does not switch on a gate absent from config.yaml" $
+      cfgCodeGuard (apply minimalConfig [("code_guard.mode", "warn_only")])
+        `shouldSatisfy` isNothing
+
+    it "leaves non-runtime fields of the current config untouched" $ do
+      let cur = withScr { cfgMaxAgentIter = 3 }
+          cfg = applyOverrides withScr (Map.fromList [("screener.enabled", "false")]) cur
+      cfgMaxAgentIter cfg `shouldBe` 3
+
+    it "default_system_prompt updates cfgDefaultSystemPrompt" $
+      cfgDefaultSystemPrompt (apply minimalConfig [("default_system_prompt", "You are a helpful AI.")])
+        `shouldBe` Just "You are a helpful AI."
+
+    it "default_system_prompt empty string sets to Nothing" $
+      cfgDefaultSystemPrompt
+        (apply minimalConfig { cfgDefaultSystemPrompt = Just "old" } [("default_system_prompt", "")])
+        `shouldBe` Nothing
+
+    it "unknown keys are ignored — known fields unchanged" $ do
+      let cfg = apply minimalConfig [("totally.unknown", "value")]
+      cfgScreener            cfg `shouldSatisfy` isNothing
+      cfgDefaultSystemPrompt cfg `shouldBe` Nothing
 
     it "TVar updated immediately after atomically writing patched config" $ do
-      let sc  = ScreenConfig { scUrl = "http://localhost:9000", scMode = HardBlock }
-          cfg = minimalConfig { cfgScreener = Just sc }
-          patch = Map.fromList [("screener.mode", "warn_only")]
-      cfgVar <- newTVarIO cfg
-      atomically $ modifyTVar' cfgVar (applyPatchToConfig patch)
+      cfgVar <- newTVarIO withScr
+      atomically $ modifyTVar' cfgVar
+        (applyOverrides withScr (Map.fromList [("screener.mode", "warn_only")]))
       updated <- readTVarIO cfgVar
       fmap scMode (cfgScreener updated) `shouldBe` Just WarnOnly
+
+  describe "effectiveGateState" $ do
+
+    it "reports config.yaml state for every gate when nothing is overridden" $ do
+      let base = minimalConfig
+                   { cfgReasoningJudge = Just JudgeConfig { jcMode = JWarnOnly, jcModelUrl = Nothing } }
+          st   = effectiveGateState base Map.empty
+      Map.lookup "reasoning_judge.enabled" st `shouldBe` Just "true"
+      Map.lookup "reasoning_judge.mode"    st `shouldBe` Just "warn_only"
+      Map.lookup "agent_judge.enabled"     st `shouldBe` Just "false"
+      Map.lookup "screener.enabled"        st `shouldBe` Just "false"
+      Map.size st `shouldBe` 10
+
+    it "reflects overrides, including the mode of a disabled gate" $ do
+      let st = effectiveGateState minimalConfig (Map.fromList
+                 [ ("agent_judge.enabled", "true")
+                 , ("code_guard.mode", "warn_only")
+                 ])
+      Map.lookup "agent_judge.enabled" st `shouldBe` Just "true"
+      Map.lookup "code_guard.enabled"  st `shouldBe` Just "false"
+      Map.lookup "code_guard.mode"     st `shouldBe` Just "warn_only"
+
+    it "agrees with applyOverrides on which gates are on" $ do
+      let ov  = Map.fromList [("pre_screener.enabled", "true"), ("screener.enabled", "false")]
+          cfg = applyOverrides minimalConfig ov minimalConfig
+          st  = effectiveGateState minimalConfig ov
+      (Map.lookup "pre_screener.enabled" st == Just "true") `shouldBe` isJust (cfgPreScreener cfg)
+      (Map.lookup "screener.enabled" st == Just "true")     `shouldBe` isJust (cfgScreener cfg)

@@ -133,7 +133,6 @@ Multi-turn conversation. Guardian manages a server-side conversation store keyed
   "max_tokens": 1024,
   "temperature": 0.8,
   "include_reasoning": false,
-  "chat_template": "deepseek-r1",
   "session_id": "conv-abc-123"
 }
 ```
@@ -145,7 +144,6 @@ Multi-turn conversation. Guardian manages a server-side conversation store keyed
 | `max_tokens` | int | no | Token limit |
 | `temperature` | float | no | Sampling temperature |
 | `include_reasoning` | bool | no | Include reasoning trace |
-| `chat_template` | string | no | Override config — `"deepseek-r1"`, `"llama3"`, or `"phi4"` |
 | `session_id` | string | no | Resume an existing conversation; omit to start a new one |
 
 **Response `200`**
@@ -547,12 +545,23 @@ Replace the entire filter rule list — identical request/response shape to `POS
 
 ### GET /admin/config
 
-Return every runtime-configurable key currently stored in the config database (only keys that have been patched at least once via `PATCH /admin/config` appear here — this is a change log, not a dump of `config.yaml`).
+Return the effective `enabled` / `mode` state of all five gates, plus every other override stored through `PATCH /admin/config` (for example `default_system_prompt`).
+
+The ten gate keys (`<gate>.enabled` and `<gate>.mode` for `screener`, `pre_screener`, `code_guard`, `reasoning_judge` and `agent_judge`) are always present. They report what the proxy is actually doing: the `config.yaml` setting, with any stored override applied on top. A disabled gate still reports the mode it will use when it's switched back on.
 
 **Response `200`**
 ```json
 {
+  "screener.enabled": "true",
   "screener.mode": "warn_only",
+  "pre_screener.enabled": "true",
+  "pre_screener.mode": "hard_block",
+  "code_guard.enabled": "true",
+  "code_guard.mode": "hard_block",
+  "reasoning_judge.enabled": "true",
+  "reasoning_judge.mode": "hard_block",
+  "agent_judge.enabled": "false",
+  "agent_judge.mode": "warn_only",
   "default_system_prompt": "You are a helpful assistant."
 }
 ```
@@ -580,6 +589,25 @@ Update one or more runtime-configurable gate settings. Takes effect immediately 
 | `default_system_prompt` | any string (empty string clears it) |
 | `max_tokens_default` | integer (reserved; not yet read by any handler) |
 | `temperature_default` | float (reserved; not yet read by any handler) |
+
+Invalid values are also rejected and listed in `ignored`: `.enabled` keys accept only `true` / `false`, and `.mode` keys accept only `hard_block` / `warn_only`.
+
+**How gate overrides combine with `config.yaml`**
+
+- Overrides are saved in the audit database and reapplied at startup, so they survive a proxy restart. `config.yaml` is the baseline; a stored override always wins.
+- Switching a gate back on (`<gate>.enabled: true`) restores its `config.yaml` settings (URL, threshold, and so on).
+- A gate with no section in `config.yaml` can still be switched on. It then uses built-in defaults:
+
+| Gate | Default settings |
+|---|---|
+| `screener` | the inference server URL, `hard_block` |
+| `pre_screener` | `http://localhost:8003`, `hard_block`, threshold `0.5` |
+| `code_guard` | `hard_block` |
+| `reasoning_judge` / `agent_judge` | `warn_only`, judge calls go to the inference server |
+
+- A `.mode` override alone does not switch on a gate that is off.
+- A disabled PromptGuard (`pre_screener`) or LLaMA Guard (`screener`) gate is not called at all.
+- Switching a gate on doesn't start its backing service. If PromptGuard or the guard model isn't running, the gate fails open (requests pass) as usual.
 
 `max_requests_per_user`, `rate_limit_window_seconds`, and `allowed_origins` are **not** in this list — they're `config.yaml`-only and require a restart to change, unlike the gate settings above.
 

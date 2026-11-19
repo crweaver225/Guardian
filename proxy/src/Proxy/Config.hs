@@ -3,6 +3,10 @@ module Proxy.Config
   , ClassifierConfig (..)
   , loadConfig
   , readFilterRules
+  , defaultScreenConfig
+  , defaultPreScreenConfig
+  , defaultCodeGuardConfig
+  , defaultJudgeConfig
   , writeRules
   ) where
 
@@ -17,7 +21,6 @@ import           System.Directory    (doesFileExist)
 import           System.Environment  (lookupEnv)
 import           Text.Read           (readMaybe)
 
-import           Proxy.Types         (ChatTemplate (..))
 import           Proxy.Classifier    (Classifier, loadClassifier)
 import qualified Proxy.CodeGuard     as CG
 import           Proxy.CodeGuard     (CodeGuardConfig (..))
@@ -53,7 +56,6 @@ data Config = Config
   , cfgScreener            :: Maybe ScreenConfig
   , cfgPreScreener         :: Maybe PreScreenConfig
   , cfgCodeGuard           :: Maybe CodeGuardConfig
-  , cfgChatTemplate        :: Maybe ChatTemplate
   , cfgReasoningJudge      :: Maybe JudgeConfig   -- Gate 5a: reasoning trace judge
   , cfgAgentJudge          :: Maybe JudgeConfig   -- Gate 5b: agent action judge
   , cfgDefaultSystemPrompt :: Maybe Text          -- prepended to every /chat request
@@ -87,7 +89,6 @@ data FilterConfig = FilterConfig
   , filterConfigScreener            :: Maybe ScreenerYaml
   , filterConfigPreScreener         :: Maybe PreScreenerYaml
   , filterConfigCodeGuard           :: Maybe CodeGuardYaml
-  , filterConfigChatTemplate        :: Maybe ChatTemplate
   , filterConfigReasoningJudge      :: Maybe JudgeYaml
   , filterConfigAgentJudge          :: Maybe JudgeYaml
   , filterConfigDefaultSystemPrompt :: Maybe Text
@@ -106,7 +107,6 @@ instance FromJSON FilterConfig where
       <*> o .:? "screener"
       <*> o .:? "pre_screener"
       <*> o .:? "code_guard"
-      <*> o .:? "chat_template"
       <*> o .:? "reasoning_judge"
       <*> o .:? "agent_judge"
       <*> o .:? "default_system_prompt"
@@ -181,6 +181,35 @@ defaultAllowedOrigins :: [Text]
 defaultAllowedOrigins = ["http://localhost:5173", "http://localhost:8000"]
 
 -- ---------------------------------------------------------------------------
+-- Gate defaults
+--
+-- Used when a gate is switched on at runtime (PATCH /admin/config) but has
+-- no section in config.yaml to take its settings from.
+-- ---------------------------------------------------------------------------
+
+-- | LLaMA Guard is served by the inference server, so default to its URL.
+defaultScreenConfig :: Config -> ScreenConfig
+defaultScreenConfig cfg = ScreenConfig
+  { scUrl  = cfgModelServer cfg
+  , scMode = SC.HardBlock
+  }
+
+-- | Matches the PromptGuard server's default port and the YAML defaults.
+defaultPreScreenConfig :: PreScreenConfig
+defaultPreScreenConfig = PreScreenConfig
+  { pscUrl       = "http://localhost:8003"
+  , pscMode      = PS.HardBlock
+  , pscThreshold = 0.5
+  }
+
+defaultCodeGuardConfig :: CodeGuardConfig
+defaultCodeGuardConfig = CodeGuardConfig { cgcMode = CG.HardBlock }
+
+-- | Judges default to warn_only, matching the YAML default.
+defaultJudgeConfig :: JudgeConfig
+defaultJudgeConfig = JudgeConfig { jcMode = JWarnOnly, jcModelUrl = Nothing }
+
+-- ---------------------------------------------------------------------------
 -- Loaders
 -- ---------------------------------------------------------------------------
 
@@ -211,7 +240,6 @@ loadConfig = do
     , cfgScreener            = msc
     , cfgPreScreener         = mpsc
     , cfgCodeGuard           = mcg
-    , cfgChatTemplate        = filterConfigChatTemplate fc
     , cfgReasoningJudge      = mrj
     , cfgAgentJudge          = maj
     , cfgDefaultSystemPrompt = filterConfigDefaultSystemPrompt fc
@@ -240,13 +268,13 @@ loadFilterConfig :: FilePath -> IO FilterConfig
 loadFilterConfig path = do
   exists <- doesFileExist path
   if not exists
-    then pure (FilterConfig [] Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing False Nothing 60 defaultAllowedOrigins)
+    then pure (FilterConfig [] Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing False Nothing 60 defaultAllowedOrigins)
     else do
       result <- Yaml.decodeFileEither path
       case result of
         Left err -> do
           putStrLn $ "Warning: filter config parse error: " <> Yaml.prettyPrintParseException err
-          pure (FilterConfig [] Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing False Nothing 60 defaultAllowedOrigins)
+          pure (FilterConfig [] Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing False Nothing 60 defaultAllowedOrigins)
         Right fc -> pure fc
 
 parseScreenerYaml :: ScreenerYaml -> Maybe ScreenConfig

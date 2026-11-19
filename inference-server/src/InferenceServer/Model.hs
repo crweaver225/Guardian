@@ -11,15 +11,25 @@ module InferenceServer.Model
   , newSession
   , resumeSession
   , freeSession
+    -- * Generation with stop sequences
+  , GenOptions (..)
+  , generate
+  , generateStream
+  , sessionGenerate
+  , modelMeta
+  , modelBosText
   ) where
 
 import           Control.Concurrent  (MVar, newMVar, withMVar)
 import           Control.Exception   (Exception, bracket, throwIO)
 import           Control.Monad       (when)
+import qualified Data.ByteString     as BS
 import           Data.Text           (Text)
 import qualified Data.Text           as T
-import           Foreign.C.String    (peekCString, withCString)
-import           Foreign.C.Types     (CFloat (..))
+import qualified Data.Text.Encoding  as TE
+import           Foreign.C.String    (CString, peekCString, withCString)
+import           Foreign.C.Types     (CFloat (..), CInt)
+import           Foreign.Marshal.Array (withArrayLen)
 import           Foreign.Ptr         (Ptr, freeHaskellFunPtr, nullPtr)
 
 import           InferenceServer.FFI
@@ -150,3 +160,102 @@ resumeSession s prompt maxTokens temperature =
 -- | Release a session and its dedicated llama_context.
 freeSession :: Session -> IO ()
 freeSession s = c_guardian_session_free (_sPtr s)
+
+-- ---------------------------------------------------------------------------
+-- Generation with stop sequences
+-- ---------------------------------------------------------------------------
+
+-- | Per-call generation settings.
+data GenOptions = GenOptions
+  { goMaxTokens   :: !Int
+  , goTemperature :: !Double
+  , goStops       :: ![Text]  -- ^ generation ends at the first of these (not returned)
+  , goAddSpecial  :: !Bool    -- ^ let the tokenizer add BOS; False when the
+                              --   prompt already carries its own special tokens
+  } deriving (Show, Eq)
+
+-- | One-shot generation on the model's shared context.
+generate :: Model -> Text -> GenOptions -> IO Text
+generate m prompt opts =
+  withMVar (_lock m) $ \_ ->
+  withUtf8 prompt $ \cPrompt ->
+  withStops (goStops opts) $ \cStops nStops -> do
+    result <- c_guardian_generate (_ptr m) cPrompt
+                (fromIntegral (goMaxTokens opts)) (cfloat (goTemperature opts))
+                cStops nStops (cbool (goAddSpecial opts))
+    takeCString "guardian_generate" result
+
+-- | Streaming generation. @onPiece@ receives whole UTF-8 characters only and
+-- never any part of a stop string.
+generateStream :: Model -> Text -> GenOptions -> (Text -> IO ()) -> IO ()
+generateStream m prompt opts onPiece =
+  withMVar (_lock m) $ \_ ->
+  withUtf8 prompt $ \cPrompt ->
+  withStops (goStops opts) $ \cStops nStops -> do
+    cb <- mkTokenCallback $ \cPiece _ -> peekUtf8 cPiece >>= onPiece
+    ret <- c_guardian_generate_stream (_ptr m) cPrompt
+             (fromIntegral (goMaxTokens opts)) (cfloat (goTemperature opts))
+             cStops nStops (cbool (goAddSpecial opts)) cb nullPtr
+    freeHaskellFunPtr cb
+    when (ret /= 0) $ throwIO (InferenceError "guardian_generate_stream returned -1")
+
+-- | Generation on a KV-cache session. 'Left' on context overflow or a C-level
+-- error; the caller should discard the session and fall back to 'generate'.
+sessionGenerate :: Session -> Text -> GenOptions -> IO (Either String Text)
+sessionGenerate s prompt opts =
+  withMVar (_sLock s) $ \_ ->
+  withUtf8 prompt $ \cPrompt ->
+  withStops (goStops opts) $ \cStops nStops -> do
+    result <- c_guardian_session_generate (_sPtr s) cPrompt
+                (fromIntegral (goMaxTokens opts)) (cfloat (goTemperature opts))
+                cStops nStops (cbool (goAddSpecial opts))
+    if result == nullPtr
+      then pure (Left "guardian_session_generate returned NULL (overflow or error)")
+      else Right <$> takeCString "guardian_session_generate" result
+
+-- | Read a GGUF metadata string such as @tokenizer.chat_template@.
+modelMeta :: Model -> Text -> IO (Maybe Text)
+modelMeta m key =
+  withUtf8 key $ \cKey -> do
+    result <- c_guardian_model_meta (_ptr m) cKey
+    if result == nullPtr
+      then pure Nothing
+      else Just <$> takeCString "guardian_model_meta" result
+
+-- | Text of the model's BOS token, e.g. @<s>@ or @<|begin_of_text|>@.
+modelBosText :: Model -> IO (Maybe Text)
+modelBosText m = do
+  result <- c_guardian_model_bos_text (_ptr m)
+  if result == nullPtr
+    then pure Nothing
+    else Just <$> takeCString "guardian_model_bos_text" result
+
+-- Marshalling helpers. Text crosses the FFI as UTF-8 explicitly rather than
+-- through the locale-dependent String conversions.
+
+withUtf8 :: Text -> (CString -> IO a) -> IO a
+withUtf8 t = BS.useAsCString (TE.encodeUtf8 t)
+
+peekUtf8 :: CString -> IO Text
+peekUtf8 c = TE.decodeUtf8Lenient <$> BS.packCString c
+
+-- | Copy a malloc'd result into Text and free it; throw on NULL.
+takeCString :: String -> CString -> IO Text
+takeCString fn c
+  | c == nullPtr = throwIO (InferenceError (fn <> " returned NULL"))
+  | otherwise    = do
+      t <- peekUtf8 c
+      c_guardian_free_string c
+      pure t
+
+withStops :: [Text] -> (Ptr CString -> CInt -> IO a) -> IO a
+withStops stops k = go stops []
+  where
+    go []     acc = withArrayLen (reverse acc) $ \n arr -> k arr (fromIntegral n)
+    go (t:ts) acc = withUtf8 t $ \c -> go ts (c : acc)
+
+cfloat :: Double -> CFloat
+cfloat = CFloat . realToFrac
+
+cbool :: Bool -> CInt
+cbool b = if b then 1 else 0
